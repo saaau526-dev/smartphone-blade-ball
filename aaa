@@ -45,6 +45,14 @@ local SAVE_FILE_NAME = "NKHub_Mobile_Settings.json"
 -- =========================================================
 -- パラメータ設定
 -- =========================================================
+-- 【指定タップ位置】画面全体ではなく、ここを指定した座標だけをタップする
+local TAP_TARGET_X_SCALE = 0.84
+local TAP_TARGET_Y_SCALE = 0.76
+local TAP_TARGET_OFFSET_X = 0
+local TAP_TARGET_OFFSET_Y = 0
+-- 特定のGuiButton名を指定したい場合は名前を入れる（例: "ParryButton" / 空文字 "" なら上記座標を使用）
+local TAP_TARGET_GUI_NAME = ""
+
 local TARGET_LEAD_TIME = 0.25
 local MIN_TRIGGER_DIST = 10
 local BASE_MAX_TRIGGER_DIST = 170
@@ -129,6 +137,7 @@ local S = {
 	autoCameraEnabled = true,
 	freeCamEnabled = false,
 	tapParryEnabled = true,
+	showTapTargetEnabled = true,
 	currentFov = defaultCamFov,
 	posXScale = 0.5,
 	posXOffset = -270,
@@ -192,6 +201,7 @@ local function saveSettings()
 		autoCameraEnabled = S.autoCameraEnabled,
 		freeCamEnabled = S.freeCamEnabled,
 		tapParryEnabled = S.tapParryEnabled,
+		showTapTargetEnabled = S.showTapTargetEnabled,
 		fov = S.currentFov,
 		posXScale = pos.X.Scale,
 		posXOffset = pos.X.Offset,
@@ -241,6 +251,7 @@ do
 			if type(d.autoCameraEnabled) == "boolean" then S.autoCameraEnabled = d.autoCameraEnabled end
 			if type(d.freeCamEnabled) == "boolean" then S.freeCamEnabled = d.freeCamEnabled end
 			if type(d.tapParryEnabled) == "boolean" then S.tapParryEnabled = d.tapParryEnabled end
+			if type(d.showTapTargetEnabled) == "boolean" then S.showTapTargetEnabled = d.showTapTargetEnabled end
 			if type(d.fov) == "number" then S.currentFov = math.clamp(d.fov, MIN_FOV, MAX_FOV) end
 			if type(d.posXScale) == "number" then S.posXScale = d.posXScale end
 			if type(d.posXOffset) == "number" then S.posXOffset = d.posXOffset end
@@ -618,7 +629,6 @@ local function updateFreeCam(dt, now)
 		mv -= Vector3.yAxis
 	end
 
-	-- スマホのサムスティック＆UP/DOWNボタン入力を反映
 	local hum = getHumanoid()
 	if hum and hum.MoveDirection.Magnitude > 0.05 then
 		local camFlatFwd = Vector3.new(fwd.X, 0, fwd.Z)
@@ -682,13 +692,36 @@ local function isTargetingMe(ball)
 end
 
 -- =========================================================
--- スマホ（タップ）＆PC（Fキー）両対応パリー入力送出
+-- 指定座標タップ＆PC（Fキー）パリー入力送出
 -- =========================================================
-local function getSafeTapScreenPoint()
+local function findDesignatedGuiCenter()
+	if type(TAP_TARGET_GUI_NAME) ~= "string" or TAP_TARGET_GUI_NAME == "" then
+		return nil
+	end
+	local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+	local searchRoots = { playerGui, UiParent }
+	for _, root in ipairs(searchRoots) do
+		if root then
+			local found = root:FindFirstChild(TAP_TARGET_GUI_NAME, true)
+			if found and found:IsA("GuiObject") and found.Visible then
+				local center = found.AbsolutePosition + (found.AbsoluteSize * 0.5)
+				return math.floor(center.X), math.floor(center.Y)
+			end
+		end
+	end
+	return nil
+end
+
+local function getDesignatedTapScreenPoint()
+	local gx, gy = findDesignatedGuiCenter()
+	if gx and gy then
+		return gx, gy
+	end
 	local cam = workspace.CurrentCamera
 	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-	-- UIやサムスティックを避けた画面右上寄り（空いている領域）をタップ
-	return math.floor(vp.X * 0.78), math.floor(vp.Y * 0.34)
+	local tx = math.clamp(vp.X * TAP_TARGET_X_SCALE + TAP_TARGET_OFFSET_X, 0, math.max(vp.X - 1, 0))
+	local ty = math.clamp(vp.Y * TAP_TARGET_Y_SCALE + TAP_TARGET_OFFSET_Y, 0, math.max(vp.Y - 1, 0))
+	return math.floor(tx + 0.5), math.floor(ty + 0.5)
 end
 
 local function releaseParryInput()
@@ -696,7 +729,7 @@ local function releaseParryInput()
 		VirtualInputManager:SendKeyEvent(false, TARGET_KEY, false, game)
 	end)
 	if IS_MOBILE or S.tapParryEnabled then
-		local tx, ty = getSafeTapScreenPoint()
+		local tx, ty = getDesignatedTapScreenPoint()
 		pcall(function()
 			VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, false, game, 1)
 		end)
@@ -725,7 +758,7 @@ local function fireSingleParry(customGap, snapLookPos)
 			VirtualInputManager:SendKeyEvent(true, TARGET_KEY, false, game)
 		end)
 		if IS_MOBILE or S.tapParryEnabled then
-			local tx, ty = getSafeTapScreenPoint()
+			local tx, ty = getDesignatedTapScreenPoint()
 			pcall(function()
 				VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, true, game, 1)
 			end)
@@ -819,7 +852,6 @@ local function updateHumanMovement(now, rootPart, isTargetedNow)
 	local hum = getHumanoid()
 	if not hum or hum.Health <= 0 then return end
 
-	-- スマホのサムスティック手動操作中も検知して優先する
 	if hum.MoveDirection.Magnitude > 0.15 and not S.humanMoveTarget then
 		S.lastManualInputClock = now
 	end
@@ -1047,18 +1079,41 @@ local function switchTab(tabId)
 	end
 end
 
+local function updateTapTargetMarker()
+	if not UI.TapMarker then return end
+	local tx, ty = getDesignatedTapScreenPoint()
+	UI.TapMarker.Position = UDim2.fromOffset(tx, ty)
+	UI.TapMarker.Visible = S.showTapTargetEnabled and (S.enabled or S.tapParryEnabled)
+end
+
 local function buildMobileFloatingControls(sg)
-	-- スマホ用: 手動 TAP PARRY ボタン（ドラッグ移動可）
+	-- 指定タップ位置を示すマーカー（画面全体の適当な場所ではなく指定箇所であることを明示）
+	local marker = Instance.new("Frame")
+	marker.Name = "DesignatedTapSpotMarker"
+	marker.Size = UDim2.new(0, 26, 0, 26)
+	marker.AnchorPoint = Vector2.new(0.5, 0.5)
+	marker.BackgroundColor3 = THEME.cyan
+	marker.BackgroundTransparency = 0.65
+	marker.BorderSizePixel = 0
+	marker.Visible = false
+	marker.Parent = sg
+	Instance.new("UICorner", marker).CornerRadius = UDim.new(1, 0)
+	local mStroke = Instance.new("UIStroke", marker)
+	mStroke.Color = THEME.cyan
+	mStroke.Thickness = 2
+	UI.TapMarker = marker
+
+	-- 手動で指定箇所をタップするボタン
 	local tapBtn = Instance.new("TextButton")
 	tapBtn.Name = "MobileTapParryBtn"
-	tapBtn.Size = UDim2.new(0, 74, 0, 74)
-	tapBtn.Position = UDim2.new(1, -96, 0.5, -90)
+	tapBtn.Size = UDim2.new(0, 72, 0, 72)
+	tapBtn.Position = UDim2.new(1, -94, 0.5, -90)
 	tapBtn.BackgroundColor3 = Color3.fromRGB(16, 44, 68)
 	tapBtn.BackgroundTransparency = 0.15
 	tapBtn.BorderSizePixel = 0
-	tapBtn.Text = "TAP\nPARRY"
+	tapBtn.Text = "SPOT\nTAP"
 	tapBtn.TextColor3 = THEME.cyan
-	tapBtn.TextSize = 13
+	tapBtn.TextSize = 12
 	tapBtn.Font = Enum.Font.GothamBlack
 	tapBtn.Visible = IS_MOBILE
 	tapBtn.Parent = sg
@@ -1169,7 +1224,7 @@ local function buildTopAndNav(mf)
 	title.Size = UDim2.new(0, 200, 0, 20)
 	title.Position = UDim2.new(0, 46, 0, 4)
 	title.BackgroundTransparency = 1
-	title.Text = IS_MOBILE and "NK HUB · MOBILE" or "NK HUB · TOUCH/PC"
+	title.Text = IS_MOBILE and "NK HUB · MOBILE" or "NK HUB · SPOT TAP"
 	title.TextColor3 = THEME.textMain
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
@@ -1180,7 +1235,7 @@ local function buildTopAndNav(mf)
 	sub.Size = UDim2.new(0, 360, 0, 14)
 	sub.Position = UDim2.new(0, 46, 0, 25)
 	sub.BackgroundTransparency = 1
-	sub.Text = "TAP PARRY · UP/BACK SNAP · KEEP DIST & 1V1 Q"
+	sub.Text = "SPOT TAP · UP/BACK SNAP · KEEP DIST & 1V1 Q"
 	sub.TextColor3 = THEME.cyanSoft
 	sub.TextSize = 9
 	sub.TextXAlignment = Enum.TextXAlignment.Left
@@ -1293,7 +1348,7 @@ local function buildMainLeft(mainPage)
 	autoT.Size = UDim2.new(0.7, 0, 0, 18)
 	autoT.Position = UDim2.new(0, 10, 0, 6)
 	autoT.BackgroundTransparency = 1
-	autoT.Text = "AUTO PARRY (TAP)"
+	autoT.Text = "AUTO PARRY (SPOT)"
 	autoT.TextColor3 = THEME.textMain
 	autoT.TextSize = 12
 	autoT.TextXAlignment = Enum.TextXAlignment.Left
@@ -1680,7 +1735,7 @@ local function buildMainRight(mainPage)
 	foot.Size = UDim2.new(1, -16, 0, 16)
 	foot.Position = UDim2.new(0, 8, 0, 95)
 	foot.BackgroundTransparency = 1
-	foot.Text = "TAP INPUT · UP/BACK SNAP · KEEP DIST"
+	foot.Text = string.format("SPOT (%.2f, %.2f) · KEEP DIST", TAP_TARGET_X_SCALE, TAP_TARGET_Y_SCALE)
 	foot.TextColor3 = THEME.cyanSoft
 	foot.TextSize = 8
 	foot.TextXAlignment = Enum.TextXAlignment.Left
@@ -1728,7 +1783,7 @@ local function buildSubPages(body)
 	UI.FreeCamSubBtn, UI.FreeCamSubStroke = makeSubBtn(94, "FREE CAMERA (TOUCH DRAG + UP/DN) : OFF")
 	UI.AutoCamSubBtn, UI.AutoCamSubStroke = makeSubBtn(136, "AUTO CAMERA (UP / BACK SNAP) : ON")
 	UI.HumanSubBtn, UI.HumanSubStroke = makeSubBtn(178, "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF")
-	UI.TapBtnSubBtn, UI.TapBtnSubStroke = makeSubBtn(220, "FLOATING TAP PARRY BUTTON : ON")
+	UI.TapSpotMarkerSubBtn, UI.TapSpotMarkerSubStroke = makeSubBtn(220, "TAP SPOT MARKER : ON")
 
 	local sys = Instance.new("Frame")
 	sys.Name = "SYSTEM"
@@ -1752,7 +1807,10 @@ local function buildSubPages(body)
 	sBody.Position = UDim2.new(0, 8, 0, 10)
 	sBody.BackgroundTransparency = 1
 	sBody.Text = string.format(
-		"• Tap Parry: Sends screen tap & F-key on auto-parry trigger\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Free Cam: Drag screen to look, joystick + UP/DN pad to move\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
+		"• Spot Tap: Taps only configured spot (%.2f, %.2f) or GUI '%s'\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Free Cam: Drag screen to look, joystick + UP/DN pad to move\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
+		TAP_TARGET_X_SCALE,
+		TAP_TARGET_Y_SCALE,
+		TAP_TARGET_GUI_NAME ~= "" and TAP_TARGET_GUI_NAME or "NONE",
 		HUMAN_KEEP_DISTANCE,
 		SAVE_FILE_NAME
 	)
@@ -1815,11 +1873,9 @@ local function bindUiEvents(mf)
 		UI.EspSubBtn.Text = S.espEnabled and "PLAYER ABILITY & FRIEND ESP : ON" or "PLAYER ABILITY & FRIEND ESP : OFF"
 		UI.EspSubBtn.TextColor3 = S.espEnabled and THEME.greenGlow or THEME.textSub
 
-		if UI.MobileTapBtn then
-			UI.MobileTapBtn.Visible = S.tapParryEnabled
-		end
-		UI.TapBtnSubBtn.Text = S.tapParryEnabled and "FLOATING TAP PARRY BUTTON : ON" or "FLOATING TAP PARRY BUTTON : OFF"
-		UI.TapBtnSubBtn.TextColor3 = S.tapParryEnabled and THEME.cyan or THEME.textSub
+		UI.TapSpotMarkerSubBtn.Text = S.showTapTargetEnabled and "TAP SPOT MARKER : ON" or "TAP SPOT MARKER : OFF"
+		UI.TapSpotMarkerSubBtn.TextColor3 = S.showTapTargetEnabled and THEME.cyan or THEME.textSub
+		updateTapTargetMarker()
 
 		local ratio = (S.currentFov - MIN_FOV) / (MAX_FOV - MIN_FOV)
 		UI.SliderFill.Size = UDim2.new(ratio, 0, 1, 0)
@@ -1851,8 +1907,8 @@ local function bindUiEvents(mf)
 		S.rangeVisualEnabled = not S.rangeVisualEnabled
 		syncAllUi(); saveSettings()
 	end
-	local function toggleTapBtn()
-		S.tapParryEnabled = not S.tapParryEnabled
+	local function toggleTapMarker()
+		S.showTapTargetEnabled = not S.showTapTargetEnabled
 		syncAllUi(); saveSettings()
 	end
 
@@ -1867,11 +1923,11 @@ local function bindUiEvents(mf)
 	UI.HumanSubBtn.MouseButton1Click:Connect(toggleHuman)
 	UI.EspBtn.MouseButton1Click:Connect(toggleEsp)
 	UI.EspSubBtn.MouseButton1Click:Connect(toggleEsp)
-	UI.TapBtnSubBtn.MouseButton1Click:Connect(toggleTapBtn)
+	UI.TapSpotMarkerSubBtn.MouseButton1Click:Connect(toggleTapMarker)
 
 	UI.ResetBtn.MouseButton1Click:Connect(function()
 		S.enabled = true; S.rangeVisualEnabled = true; S.espEnabled = true
-		S.humanMoveEnabled = false; S.autoCameraEnabled = true; S.tapParryEnabled = IS_MOBILE
+		S.humanMoveEnabled = false; S.autoCameraEnabled = true; S.showTapTargetEnabled = true
 		if S.freeCamEnabled then S.freeCamEnabled = false; exitFreeCam() end
 		S.currentFov = defaultCamFov
 		syncAllUi(); saveSettings()
@@ -2001,6 +2057,7 @@ RunService.RenderStepped:Connect(function(dt)
 	if cam and math.abs(cam.FieldOfView - S.currentFov) > 0.2 then
 		cam.FieldOfView = S.currentFov
 	end
+	updateTapTargetMarker()
 	if S.freeCamEnabled then updateFreeCam(dt, now) else updateAutoCamSnap(now) end
 
 	local rootPart = getRootPart()
