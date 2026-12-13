@@ -45,13 +45,16 @@ local SAVE_FILE_NAME = "NKHub_Mobile_Settings.json"
 -- =========================================================
 -- パラメータ設定
 -- =========================================================
--- 【指定タップ位置】画面全体ではなく、ここを指定した座標だけをタップする
+-- 【指定Hotbarボタン】PlayerGui.Hotbar.Block / PlayerGui.Hotbar.Ability を優先タップ
+local HOTBAR_CONTAINER_NAME = "Hotbar"
+local HOTBAR_BLOCK_BUTTON_NAME = "Block"
+local HOTBAR_ABILITY_BUTTON_NAME = "Ability"
+
+-- Hotbarボタンが見つからない場合のフォールバック画面座標
 local TAP_TARGET_X_SCALE = 0.84
 local TAP_TARGET_Y_SCALE = 0.76
 local TAP_TARGET_OFFSET_X = 0
 local TAP_TARGET_OFFSET_Y = 0
--- 特定のGuiButton名を指定したい場合は名前を入れる（例: "ParryButton" / 空文字 "" なら上記座標を使用）
-local TAP_TARGET_GUI_NAME = ""
 
 local TARGET_LEAD_TIME = 0.25
 local MIN_TRIGGER_DIST = 10
@@ -100,7 +103,7 @@ local FREE_CAM_BLOCK_KEYS = {
 local HUMAN_KEEP_DISTANCE = 24
 local HUMAN_SAFE_BUFFER = 32
 
--- 1v1（Aliveが自分+相手1人）接近＆Qアビリティ設定
+-- 1v1（Aliveが自分+相手1人）接近＆Ability(Q)設定
 local DUEL_APPROACH_STANDOFF_MIN = 24
 local DUEL_APPROACH_STANDOFF_MAX = 34
 local DUEL_ABILITY_KEY = Enum.KeyCode.Q
@@ -692,36 +695,55 @@ local function isTargetingMe(ball)
 end
 
 -- =========================================================
--- 指定座標タップ＆PC（Fキー）パリー入力送出
+-- PlayerGui.Hotbar.Block / PlayerGui.Hotbar.Ability 指定タップ
 -- =========================================================
-local function findDesignatedGuiCenter()
-	if type(TAP_TARGET_GUI_NAME) ~= "string" or TAP_TARGET_GUI_NAME == "" then
-		return nil
-	end
+local function findHotbarButton(buttonName)
 	local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
-	local searchRoots = { playerGui, UiParent }
-	for _, root in ipairs(searchRoots) do
-		if root then
-			local found = root:FindFirstChild(TAP_TARGET_GUI_NAME, true)
-			if found and found:IsA("GuiObject") and found.Visible then
-				local center = found.AbsolutePosition + (found.AbsoluteSize * 0.5)
-				return math.floor(center.X), math.floor(center.Y)
-			end
+	if not playerGui then return nil end
+
+	local hotbar = playerGui:FindFirstChild(HOTBAR_CONTAINER_NAME, true)
+	if hotbar then
+		local btn = hotbar:FindFirstChild(buttonName, true)
+		if btn and btn:IsA("GuiObject") then
+			return btn
 		end
+	end
+
+	local fallback = playerGui:FindFirstChild(buttonName, true)
+	if fallback and fallback:IsA("GuiObject") then
+		return fallback
 	end
 	return nil
 end
 
-local function getDesignatedTapScreenPoint()
-	local gx, gy = findDesignatedGuiCenter()
-	if gx and gy then
-		return gx, gy
+local function getBlockTapScreenPoint()
+	local btn = findHotbarButton(HOTBAR_BLOCK_BUTTON_NAME)
+	if btn and btn.Visible then
+		local center = btn.AbsolutePosition + (btn.AbsoluteSize * 0.5)
+		return math.floor(center.X + 0.5), math.floor(center.Y + 0.5), btn
 	end
 	local cam = workspace.CurrentCamera
 	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
 	local tx = math.clamp(vp.X * TAP_TARGET_X_SCALE + TAP_TARGET_OFFSET_X, 0, math.max(vp.X - 1, 0))
 	local ty = math.clamp(vp.Y * TAP_TARGET_Y_SCALE + TAP_TARGET_OFFSET_Y, 0, math.max(vp.Y - 1, 0))
-	return math.floor(tx + 0.5), math.floor(ty + 0.5)
+	return math.floor(tx + 0.5), math.floor(ty + 0.5), nil
+end
+
+local function tapGuiButtonAtPoint(btn, tx, ty, isDown)
+	if btn and btn:IsA("GuiButton") and btn.Active then
+		pcall(function()
+			if isDown then
+				btn:Activate()
+			end
+		end)
+	end
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, isDown, game, 1)
+	end)
+	pcall(function()
+		local stateVal = isDown and Enum.UserInputState.Begin.Value or Enum.UserInputState.End.Value
+		VirtualInputManager:SendTouchEvent(99, stateVal, tx, ty)
+	end)
 end
 
 local function releaseParryInput()
@@ -729,13 +751,8 @@ local function releaseParryInput()
 		VirtualInputManager:SendKeyEvent(false, TARGET_KEY, false, game)
 	end)
 	if IS_MOBILE or S.tapParryEnabled then
-		local tx, ty = getDesignatedTapScreenPoint()
-		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, false, game, 1)
-		end)
-		pcall(function()
-			VirtualInputManager:SendTouchEvent(99, Enum.UserInputState.End.Value, tx, ty)
-		end)
+		local tx, ty, blockBtn = getBlockTapScreenPoint()
+		tapGuiButtonAtPoint(blockBtn, tx, ty, false)
 	end
 end
 
@@ -758,13 +775,8 @@ local function fireSingleParry(customGap, snapLookPos)
 			VirtualInputManager:SendKeyEvent(true, TARGET_KEY, false, game)
 		end)
 		if IS_MOBILE or S.tapParryEnabled then
-			local tx, ty = getDesignatedTapScreenPoint()
-			pcall(function()
-				VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, true, game, 1)
-			end)
-			pcall(function()
-				VirtualInputManager:SendTouchEvent(99, Enum.UserInputState.Begin.Value, tx, ty)
-			end)
+			local tx, ty, blockBtn = getBlockTapScreenPoint()
+			tapGuiButtonAtPoint(blockBtn, tx, ty, true)
 		end
 		task.wait(KEY_HOLD_TIME)
 		if S.keyPressToken == tok then
@@ -773,6 +785,35 @@ local function fireSingleParry(customGap, snapLookPos)
 		end
 	end)
 	return true
+end
+
+local function triggerDuelAbilityTapOrKey()
+	local abBtn = findHotbarButton(HOTBAR_ABILITY_BUTTON_NAME)
+	local hasTapCenter = false
+	local ax, ay = 0, 0
+	if abBtn and abBtn.Visible then
+		local center = abBtn.AbsolutePosition + (abBtn.AbsoluteSize * 0.5)
+		ax, ay = math.floor(center.X + 0.5), math.floor(center.Y + 0.5)
+		hasTapCenter = true
+	end
+
+	task.spawn(function()
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, DUEL_ABILITY_KEY, false, game)
+		end)
+		if hasTapCenter then
+			tapGuiButtonAtPoint(abBtn, ax, ay, true)
+		elseif abBtn and abBtn:IsA("GuiButton") then
+			pcall(function() abBtn:Activate() end)
+		end
+		task.wait(0.03)
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(false, DUEL_ABILITY_KEY, false, game)
+		end)
+		if hasTapCenter then
+			tapGuiButtonAtPoint(abBtn, ax, ay, false)
+		end
+	end)
 end
 
 local function tryDuelApproachAndAbility(now, rootPart, hum, enemyPos)
@@ -801,15 +842,7 @@ local function tryDuelApproachAndAbility(now, rootPart, hum, enemyPos)
 
 	if (now - S.lastDuelAbilityClock) >= DUEL_ABILITY_COOLDOWN and dist <= DUEL_ABILITY_TRIGGER_DIST then
 		S.lastDuelAbilityClock = now
-		task.spawn(function()
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(true, DUEL_ABILITY_KEY, false, game)
-			end)
-			task.wait(0.03)
-			pcall(function()
-				VirtualInputManager:SendKeyEvent(false, DUEL_ABILITY_KEY, false, game)
-			end)
-		end)
+		triggerDuelAbilityTapOrKey()
 	end
 
 	return true
@@ -860,7 +893,7 @@ local function updateHumanMovement(now, rootPart, isTargetedNow)
 		return
 	end
 
-	-- 1v1時は専用の間合い調整＆Q発動ロジック（ジャンプも挟む）
+	-- 1v1時は専用の間合い調整＆Hotbar.Abilityタップ発動
 	local _, duelEnemyPos = getAliveDuelOpponent()
 	if duelEnemyPos then
 		tryDuelApproachAndAbility(now, rootPart, hum, duelEnemyPos)
@@ -1081,16 +1114,15 @@ end
 
 local function updateTapTargetMarker()
 	if not UI.TapMarker then return end
-	local tx, ty = getDesignatedTapScreenPoint()
+	local tx, ty = getBlockTapScreenPoint()
 	UI.TapMarker.Position = UDim2.fromOffset(tx, ty)
 	UI.TapMarker.Visible = S.showTapTargetEnabled and (S.enabled or S.tapParryEnabled)
 end
 
 local function buildMobileFloatingControls(sg)
-	-- 指定タップ位置を示すマーカー（画面全体の適当な場所ではなく指定箇所であることを明示）
 	local marker = Instance.new("Frame")
 	marker.Name = "DesignatedTapSpotMarker"
-	marker.Size = UDim2.new(0, 26, 0, 26)
+	marker.Size = UDim2.new(0, 24, 0, 24)
 	marker.AnchorPoint = Vector2.new(0.5, 0.5)
 	marker.BackgroundColor3 = THEME.cyan
 	marker.BackgroundTransparency = 0.65
@@ -1103,7 +1135,6 @@ local function buildMobileFloatingControls(sg)
 	mStroke.Thickness = 2
 	UI.TapMarker = marker
 
-	-- 手動で指定箇所をタップするボタン
 	local tapBtn = Instance.new("TextButton")
 	tapBtn.Name = "MobileTapParryBtn"
 	tapBtn.Size = UDim2.new(0, 72, 0, 72)
@@ -1111,7 +1142,7 @@ local function buildMobileFloatingControls(sg)
 	tapBtn.BackgroundColor3 = Color3.fromRGB(16, 44, 68)
 	tapBtn.BackgroundTransparency = 0.15
 	tapBtn.BorderSizePixel = 0
-	tapBtn.Text = "SPOT\nTAP"
+	tapBtn.Text = "TAP\nBLOCK"
 	tapBtn.TextColor3 = THEME.cyan
 	tapBtn.TextSize = 12
 	tapBtn.Font = Enum.Font.GothamBlack
@@ -1129,7 +1160,6 @@ local function buildMobileFloatingControls(sg)
 		end
 	end)
 
-	-- スマホ用: Free Cam UP / DOWN 昇降パッド
 	local pad = Instance.new("Frame")
 	pad.Name = "FreeCamVerticalPad"
 	pad.Size = UDim2.new(0, 56, 0, 118)
@@ -1221,10 +1251,10 @@ local function buildTopAndNav(mf)
 	bIcon.Parent = badge
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(0, 200, 0, 20)
+	title.Size = UDim2.new(0, 220, 0, 20)
 	title.Position = UDim2.new(0, 46, 0, 4)
 	title.BackgroundTransparency = 1
-	title.Text = IS_MOBILE and "NK HUB · MOBILE" or "NK HUB · SPOT TAP"
+	title.Text = IS_MOBILE and "NK HUB · HOTBAR TAP" or "NK HUB · HOTBAR TAP"
 	title.TextColor3 = THEME.textMain
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
@@ -1232,10 +1262,10 @@ local function buildTopAndNav(mf)
 	title.Parent = top
 
 	local sub = Instance.new("TextLabel")
-	sub.Size = UDim2.new(0, 360, 0, 14)
+	sub.Size = UDim2.new(0, 380, 0, 14)
 	sub.Position = UDim2.new(0, 46, 0, 25)
 	sub.BackgroundTransparency = 1
-	sub.Text = "SPOT TAP · UP/BACK SNAP · KEEP DIST & 1V1 Q"
+	sub.Text = "HOTBAR.BLOCK & ABILITY · KEEP DIST & 1V1"
 	sub.TextColor3 = THEME.cyanSoft
 	sub.TextSize = 9
 	sub.TextXAlignment = Enum.TextXAlignment.Left
@@ -1348,7 +1378,7 @@ local function buildMainLeft(mainPage)
 	autoT.Size = UDim2.new(0.7, 0, 0, 18)
 	autoT.Position = UDim2.new(0, 10, 0, 6)
 	autoT.BackgroundTransparency = 1
-	autoT.Text = "AUTO PARRY (SPOT)"
+	autoT.Text = "AUTO BLOCK (TAP)"
 	autoT.TextColor3 = THEME.textMain
 	autoT.TextSize = 12
 	autoT.TextXAlignment = Enum.TextXAlignment.Left
@@ -1551,7 +1581,8 @@ local function buildMainLeft(mainPage)
 
 	local fMax = Instance.new("TextLabel")
 	fMax.Size = UDim2.new(0.5, -8, 0, 13)
-	fMax.Position = UDim2.new(0.5, 0, 0, 40)
+	fMax.Position = UDim2.new(0, 8, 0, 40)
+	fMax.Size = UDim2.new(1, -16, 0, 13)
 	fMax.BackgroundTransparency = 1
 	fMax.Text = "120°"
 	fMax.TextColor3 = THEME.textSub
@@ -1735,7 +1766,7 @@ local function buildMainRight(mainPage)
 	foot.Size = UDim2.new(1, -16, 0, 16)
 	foot.Position = UDim2.new(0, 8, 0, 95)
 	foot.BackgroundTransparency = 1
-	foot.Text = string.format("SPOT (%.2f, %.2f) · KEEP DIST", TAP_TARGET_X_SCALE, TAP_TARGET_Y_SCALE)
+	foot.Text = "HOTBAR: BLOCK & ABILITY"
 	foot.TextColor3 = THEME.cyanSoft
 	foot.TextSize = 8
 	foot.TextXAlignment = Enum.TextXAlignment.Left
@@ -1783,7 +1814,7 @@ local function buildSubPages(body)
 	UI.FreeCamSubBtn, UI.FreeCamSubStroke = makeSubBtn(94, "FREE CAMERA (TOUCH DRAG + UP/DN) : OFF")
 	UI.AutoCamSubBtn, UI.AutoCamSubStroke = makeSubBtn(136, "AUTO CAMERA (UP / BACK SNAP) : ON")
 	UI.HumanSubBtn, UI.HumanSubStroke = makeSubBtn(178, "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF")
-	UI.TapSpotMarkerSubBtn, UI.TapSpotMarkerSubStroke = makeSubBtn(220, "TAP SPOT MARKER : ON")
+	UI.TapSpotMarkerSubBtn, UI.TapSpotMarkerSubStroke = makeSubBtn(220, "BLOCK TAP MARKER : ON")
 
 	local sys = Instance.new("Frame")
 	sys.Name = "SYSTEM"
@@ -1807,10 +1838,11 @@ local function buildSubPages(body)
 	sBody.Position = UDim2.new(0, 8, 0, 10)
 	sBody.BackgroundTransparency = 1
 	sBody.Text = string.format(
-		"• Spot Tap: Taps only configured spot (%.2f, %.2f) or GUI '%s'\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Free Cam: Drag screen to look, joystick + UP/DN pad to move\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
-		TAP_TARGET_X_SCALE,
-		TAP_TARGET_Y_SCALE,
-		TAP_TARGET_GUI_NAME ~= "" and TAP_TARGET_GUI_NAME or "NONE",
+		"• Block Tap: Taps PlayerGui.%s.%s\n• Duel Ability: Taps PlayerGui.%s.%s (and Q)\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
+		HOTBAR_CONTAINER_NAME,
+		HOTBAR_BLOCK_BUTTON_NAME,
+		HOTBAR_CONTAINER_NAME,
+		HOTBAR_ABILITY_BUTTON_NAME,
 		HUMAN_KEEP_DISTANCE,
 		SAVE_FILE_NAME
 	)
@@ -1873,7 +1905,7 @@ local function bindUiEvents(mf)
 		UI.EspSubBtn.Text = S.espEnabled and "PLAYER ABILITY & FRIEND ESP : ON" or "PLAYER ABILITY & FRIEND ESP : OFF"
 		UI.EspSubBtn.TextColor3 = S.espEnabled and THEME.greenGlow or THEME.textSub
 
-		UI.TapSpotMarkerSubBtn.Text = S.showTapTargetEnabled and "TAP SPOT MARKER : ON" or "TAP SPOT MARKER : OFF"
+		UI.TapSpotMarkerSubBtn.Text = S.showTapTargetEnabled and "BLOCK TAP MARKER : ON" or "BLOCK TAP MARKER : OFF"
 		UI.TapSpotMarkerSubBtn.TextColor3 = S.showTapTargetEnabled and THEME.cyan or THEME.textSub
 		updateTapTargetMarker()
 
