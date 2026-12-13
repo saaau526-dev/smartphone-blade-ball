@@ -1,0 +1,2138 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local IS_MOBILE = UserInputService.TouchEnabled
+
+local function getSafeUiParent()
+	local ok, parent = pcall(function()
+		local test = Instance.new("Folder")
+		test.Parent = CoreGui
+		test:Destroy()
+		return CoreGui
+	end)
+	if ok and parent then
+		return parent
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local UiParent = getSafeUiParent()
+
+local BallsFolder = workspace:FindFirstChild("Balls")
+workspace.ChildAdded:Connect(function(child)
+	if child.Name == "Balls" then
+		BallsFolder = child
+	end
+end)
+
+local AliveFolder = workspace:FindFirstChild("Alive")
+workspace.ChildAdded:Connect(function(child)
+	if child.Name == "Alive" then
+		AliveFolder = child
+	end
+end)
+
+local SAVE_FILE_NAME = "NKHub_Mobile_Settings.json"
+
+-- =========================================================
+-- パラメータ設定
+-- =========================================================
+local TARGET_LEAD_TIME = 0.25
+local MIN_TRIGGER_DIST = 10
+local BASE_MAX_TRIGGER_DIST = 170
+local BOOST_MAX_TRIGGER_DIST = 540
+
+local HIGH_SPEED_START = 220
+local HIGH_SPEED_SPAN = 1080
+local MAX_HIGH_SPEED_LEAD = 0.11
+
+local CLOSE_FROM_DIST = 38
+local CLOSE_BALL_DIST = 30
+local CLOSE_EXTRA_LEAD = 0.055
+
+local KEY_HOLD_TIME = 0.015
+local MIN_SHOT_GAP = 0.032
+local MIN_SPEED_FOR_TIME = 4
+
+local AUTO_CAMERA_SNAP_DURATION = 0.20
+local AUTO_CAMERA_LERP_ALPHA = 0.78
+local AUTO_CAMERA_UPWARD_HEIGHT = 28
+local AUTO_CAMERA_UPWARD_PITCH = math.rad(28)
+
+-- 360度 Free Camera 設定（スマホはドラッグで視点回転＋画面パッドで移動/昇降、PCはShift+マウス回転）
+local FREE_CAM_SPEED = 52
+local FREE_CAM_BOOST_MULT = 2.2
+local FREE_CAM_LOOK_SENS = 0.0042
+local FREE_CAM_TOUCH_SENS = 0.0065
+local FREE_CAM_LOOK_KEY_1 = Enum.KeyCode.LeftShift
+local FREE_CAM_LOOK_KEY_2 = Enum.KeyCode.RightShift
+local FREE_CAM_BOOST_KEY = Enum.KeyCode.LeftAlt
+local FREE_CAM_DOWN_KEY = Enum.KeyCode.LeftControl
+local FREE_CAM_BLOCK_ACTION = "NKHub_FreeCamBlockPlayerInput"
+local FREE_CAM_BLOCK_KEYS = {
+	Enum.KeyCode.W,
+	Enum.KeyCode.A,
+	Enum.KeyCode.S,
+	Enum.KeyCode.D,
+	Enum.KeyCode.E,
+	Enum.KeyCode.Q,
+	Enum.KeyCode.Space,
+	Enum.KeyCode.LeftControl,
+}
+
+-- Human Move 距離維持設定（近づいてくる敵と一定距離を保つ）
+local HUMAN_KEEP_DISTANCE = 24
+local HUMAN_SAFE_BUFFER = 32
+
+-- 1v1（Aliveが自分+相手1人）接近＆Qアビリティ設定
+local DUEL_APPROACH_STANDOFF_MIN = 24
+local DUEL_APPROACH_STANDOFF_MAX = 34
+local DUEL_ABILITY_KEY = Enum.KeyCode.Q
+local DUEL_ABILITY_TRIGGER_DIST = 35
+local DUEL_ABILITY_COOLDOWN = 6.5
+
+local TARGET_KEY = Enum.KeyCode.F
+local MIN_FOV = 50
+local MAX_FOV = 120
+local defaultCamFov = math.clamp((workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView) or 70, MIN_FOV, MAX_FOV)
+
+local THEME = {
+	bgDark = Color3.fromRGB(10, 15, 24),
+	bgPanel = Color3.fromRGB(14, 22, 35),
+	bgCard = Color3.fromRGB(18, 28, 44),
+	bgCardAlt = Color3.fromRGB(13, 20, 32),
+	borderCyan = Color3.fromRGB(48, 175, 225),
+	borderDim = Color3.fromRGB(32, 58, 86),
+	cyan = Color3.fromRGB(56, 215, 255),
+	cyanSoft = Color3.fromRGB(130, 232, 255),
+	green = Color3.fromRGB(34, 197, 118),
+	greenGlow = Color3.fromRGB(74, 235, 155),
+	red = Color3.fromRGB(225, 68, 82),
+	amber = Color3.fromRGB(245, 178, 52),
+	textMain = Color3.fromRGB(238, 248, 255),
+	textSub = Color3.fromRGB(132, 162, 192),
+}
+
+local S = {
+	enabled = true,
+	rangeVisualEnabled = true,
+	espEnabled = true,
+	humanMoveEnabled = false,
+	autoCameraEnabled = true,
+	freeCamEnabled = false,
+	tapParryEnabled = true,
+	currentFov = defaultCamFov,
+	posXScale = 0.5,
+	posXOffset = -270,
+	posYScale = 0.5,
+	posYOffset = -175,
+
+	isPressingKey = false,
+	keyPressToken = 0,
+	lastFireClock = 0,
+	parrySuccessCount = 0,
+
+	autoCamSnapUntil = 0,
+	autoCamTargetPos = nil,
+	autoCamMode = "UP",
+
+	freeCamPos = nil,
+	freeCamYaw = 0,
+	freeCamPitch = 0,
+	isCamMouseLocked = false,
+	isFreeCamInputBlocked = false,
+	freeCamVerticalDir = 0,
+	savedCamType = nil,
+	freeCamRecoverCooldown = 0,
+
+	lastDuelAbilityClock = 0,
+
+	dataPingItem = nil,
+	lastPingSampleClock = 0,
+	cachedPing = 0.05,
+	lastUiUpdateClock = 0,
+	lastRingRadius = -1,
+	lastRingStressBucket = -1,
+
+	humanHomePos = nil,
+	humanMoveTarget = nil,
+	nextMoveDecisionClock = 0,
+	nextJumpDecisionClock = 0,
+	nextEvadeUpdateClock = 0,
+	evadeStrafeSign = 1,
+	lastManualInputClock = 0,
+	isDoubleJumping = false,
+
+	ballStates = {},
+	waveHistory = {},
+}
+
+for i = 1, 36 do
+	S.waveHistory[i] = 0.15
+end
+
+local rng = Random.new()
+local UI = { navButtons = {}, pages = {}, waveBars = {} }
+
+local function saveSettings()
+	local pos = UI.MainFrame and UI.MainFrame.Position or UDim2.new(S.posXScale, S.posXOffset, S.posYScale, S.posYOffset)
+	local payload = {
+		enabled = S.enabled,
+		rangeVisualEnabled = S.rangeVisualEnabled,
+		espEnabled = S.espEnabled,
+		humanMoveEnabled = S.humanMoveEnabled,
+		autoCameraEnabled = S.autoCameraEnabled,
+		freeCamEnabled = S.freeCamEnabled,
+		tapParryEnabled = S.tapParryEnabled,
+		fov = S.currentFov,
+		posXScale = pos.X.Scale,
+		posXOffset = pos.X.Offset,
+		posYScale = pos.Y.Scale,
+		posYOffset = pos.Y.Offset,
+	}
+	local okEncode, jsonStr = pcall(function()
+		return HttpService:JSONEncode(payload)
+	end)
+	if not okEncode or type(jsonStr) ~= "string" then
+		return
+	end
+	pcall(function()
+		UiParent:SetAttribute("NKHub_Mobile_SavedConfig", jsonStr)
+	end)
+	if type(writefile) == "function" then
+		pcall(writefile, SAVE_FILE_NAME, jsonStr)
+	end
+end
+
+do
+	local rawJson = nil
+	if type(isfile) == "function" and type(readfile) == "function" then
+		local okExists, exists = pcall(isfile, SAVE_FILE_NAME)
+		if okExists and exists then
+			local okRead, content = pcall(readfile, SAVE_FILE_NAME)
+			if okRead and type(content) == "string" then
+				rawJson = content
+			end
+		end
+	end
+	if not rawJson then
+		local attrBackup = UiParent:GetAttribute("NKHub_Mobile_SavedConfig")
+		if type(attrBackup) == "string" and attrBackup ~= "" then
+			rawJson = attrBackup
+		end
+	end
+	if rawJson then
+		local okDecode, d = pcall(function()
+			return HttpService:JSONDecode(rawJson)
+		end)
+		if okDecode and type(d) == "table" then
+			if type(d.enabled) == "boolean" then S.enabled = d.enabled end
+			if type(d.rangeVisualEnabled) == "boolean" then S.rangeVisualEnabled = d.rangeVisualEnabled end
+			if type(d.espEnabled) == "boolean" then S.espEnabled = d.espEnabled end
+			if type(d.humanMoveEnabled) == "boolean" then S.humanMoveEnabled = d.humanMoveEnabled end
+			if type(d.autoCameraEnabled) == "boolean" then S.autoCameraEnabled = d.autoCameraEnabled end
+			if type(d.freeCamEnabled) == "boolean" then S.freeCamEnabled = d.freeCamEnabled end
+			if type(d.tapParryEnabled) == "boolean" then S.tapParryEnabled = d.tapParryEnabled end
+			if type(d.fov) == "number" then S.currentFov = math.clamp(d.fov, MIN_FOV, MAX_FOV) end
+			if type(d.posXScale) == "number" then S.posXScale = d.posXScale end
+			if type(d.posXOffset) == "number" then S.posXOffset = d.posXOffset end
+			if type(d.posYScale) == "number" then S.posYScale = d.posYScale end
+			if type(d.posYOffset) == "number" then S.posYOffset = d.posYOffset end
+		end
+	end
+end
+
+for _, name in ipairs({ "NKHubGui", "AutoParryGui", "NKHubKeyGui", "NKHubDetectionRangeVisual", "NKHubMobileTapOverlay" }) do
+	local old = UiParent:FindFirstChild(name)
+	if old then old:Destroy() end
+end
+
+-- =========================================================
+-- キャラクター・Alive・ボール・上向き/真後ろ判定ユーティリティ
+-- =========================================================
+local function getCharPos(character)
+	if not character then return nil end
+	local a = character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Head") or character.PrimaryPart
+	return a and a.Position or nil
+end
+
+local function getRootPart()
+	local c = LocalPlayer and LocalPlayer.Character
+	return c and (c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart) or nil
+end
+
+local function getHumanoid()
+	local c = LocalPlayer and LocalPlayer.Character
+	return c and c:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local function isMyCharacterInAlive()
+	local folder = AliveFolder or workspace:FindFirstChild("Alive")
+	if folder then
+		AliveFolder = folder
+	else
+		return false
+	end
+	local char = LocalPlayer and LocalPlayer.Character
+	if char and char:IsDescendantOf(folder) then
+		return true
+	end
+	if LocalPlayer and LocalPlayer.Name then
+		local byName = folder:FindFirstChild(LocalPlayer.Name)
+		if byName then
+			return true
+		end
+	end
+	return false
+end
+
+local function getOtherAlivePositions()
+	local folder = AliveFolder or workspace:FindFirstChild("Alive")
+	local list = {}
+	if not folder then
+		return list, false
+	end
+	AliveFolder = folder
+
+	local myChar = LocalPlayer and LocalPlayer.Character
+	local hasMe = false
+
+	for _, child in ipairs(folder:GetChildren()) do
+		local isMe = false
+		if myChar and (child == myChar or child:IsDescendantOf(myChar)) then
+			isMe = true
+		elseif LocalPlayer and LocalPlayer.Name and child.Name == LocalPlayer.Name then
+			isMe = true
+		end
+
+		if isMe then
+			hasMe = true
+		else
+			local pos = nil
+			if child:IsA("Model") then
+				pos = getCharPos(child)
+			elseif child:IsA("BasePart") then
+				pos = child.Position
+			elseif child:IsA("ObjectValue") and child.Value and child.Value:IsA("Model") then
+				pos = getCharPos(child.Value)
+			end
+			if pos then
+				table.insert(list, { entry = child, pos = pos })
+			end
+		end
+	end
+
+	return list, hasMe
+end
+
+local function getAliveDuelOpponent()
+	local others, hasMe = getOtherAlivePositions()
+	if hasMe and #others == 1 then
+		return others[1].entry, others[1].pos
+	end
+	return nil, nil
+end
+
+local function getNearbyThreatPushVector(myPos, keepDist)
+	local others = getOtherAlivePositions()
+	local pushSum = Vector3.zero
+	local threatCount = 0
+	local closestDist = math.huge
+
+	for _, item in ipairs(others) do
+		local diff = Vector3.new(myPos.X - item.pos.X, 0, myPos.Z - item.pos.Z)
+		local dist = diff.Magnitude
+		if dist < keepDist then
+			threatCount += 1
+			if dist < closestDist then
+				closestDist = dist
+			end
+			local dir = dist > 1e-3 and diff.Unit or Vector3.new(rng:NextNumber(-1, 1), 0, rng:NextNumber(-1, 1)).Unit
+			local weight = math.clamp((keepDist - dist) / keepDist, 0.25, 1.5)
+			pushSum += dir * weight
+		end
+	end
+
+	if threatCount == 0 then
+		return nil, math.huge
+	end
+	if pushSum.Magnitude < 1e-3 then
+		pushSum = Vector3.new(1, 0, 0)
+	end
+	return pushSum.Unit, closestDist
+end
+
+local function findPlayer(rawName)
+	if type(rawName) ~= "string" then return nil end
+	local cleaned = rawName:gsub("^%s+", ""):gsub("%s+$", "")
+	if cleaned == "" then return nil end
+	if cleaned:sub(1, 1) == "@" then cleaned = cleaned:sub(2) end
+	local direct = Players:FindFirstChild(cleaned)
+	if direct and direct:IsA("Player") then return direct end
+	local low = string.lower(cleaned)
+	for _, p in ipairs(Players:GetPlayers()) do
+		if string.lower(p.Name) == low or string.lower(p.DisplayName) == low then
+			return p
+		end
+	end
+	return nil
+end
+
+local function getBallFromPos(ball)
+	local keys = { "from", "From", "sender", "Sender", "lastHit", "LastHit", "attacker", "Attacker" }
+	local val = nil
+	for _, k in ipairs(keys) do
+		local attr = ball:GetAttribute(k)
+		if attr ~= nil and tostring(attr) ~= "" then val = attr; break end
+		local ov = ball:FindFirstChild(k)
+		if ov and ov:IsA("ObjectValue") and ov.Value then val = ov.Value; break
+		elseif ov and ov:IsA("ValueBase") and tostring(ov.Value) ~= "" then val = ov.Value; break end
+	end
+	if type(val) == "string" then
+		local tp = findPlayer(val)
+		if tp then return getCharPos(tp.Character) end
+	elseif typeof(val) == "Instance" then
+		if val:IsA("Player") then return getCharPos(val.Character)
+		elseif val:IsA("Model") then return getCharPos(val) or getCharPos(Players:GetPlayerFromCharacter(val) and Players:GetPlayerFromCharacter(val).Character)
+		elseif val:IsA("BasePart") then
+			local p = Players:GetPlayerFromCharacter(val.Parent)
+			return p and getCharPos(p.Character) or val.Position
+		end
+	elseif typeof(val) == "Vector3" then
+		return val
+	end
+	return nil
+end
+
+local function resolveUpwardJudgmentPos(ball)
+	local rp = getRootPart()
+	if ball then
+		local tAttr = ball:GetAttribute("target")
+		if tAttr ~= nil and tostring(tAttr) ~= "" then
+			local tp = findPlayer(tostring(tAttr))
+			if tp and tp ~= LocalPlayer then
+				local pos = getCharPos(tp.Character)
+				if pos then return pos + Vector3.new(0, AUTO_CAMERA_UPWARD_HEIGHT, 0) end
+			end
+		end
+		local fPos = getBallFromPos(ball)
+		if fPos then return fPos + Vector3.new(0, AUTO_CAMERA_UPWARD_HEIGHT, 0) end
+		if ball:IsA("BasePart") then return ball.Position + Vector3.new(0, AUTO_CAMERA_UPWARD_HEIGHT, 0) end
+	end
+	if rp then return rp.Position + Vector3.new(0, AUTO_CAMERA_UPWARD_HEIGHT + 4, 0) end
+	return nil
+end
+
+local function resolveBackwardPos()
+	local cam = workspace.CurrentCamera
+	local rp = getRootPart()
+	local origin = cam and cam.CFrame.Position or (rp and rp.Position)
+	if not origin then return nil end
+
+	local fwd = cam and cam.CFrame.LookVector or (rp and rp.CFrame.LookVector) or Vector3.new(0, 0, -1)
+	local flatFwd = Vector3.new(fwd.X, 0, fwd.Z)
+	if flatFwd.Magnitude < 1e-3 then
+		flatFwd = Vector3.new(0, 0, -1)
+	else
+		flatFwd = flatFwd.Unit
+	end
+	return origin - flatFwd * 50 + Vector3.new(0, 2, 0)
+end
+
+local function triggerAutoCamSnap(lookPos, forceMode)
+	if not S.autoCameraEnabled or S.freeCamEnabled then return end
+	local mode = forceMode or (rng:NextNumber() < 0.5 and "UP" or "BACK")
+	S.autoCamMode = mode
+
+	if mode == "BACK" then
+		local backPos = resolveBackwardPos()
+		if typeof(backPos) == "Vector3" then
+			S.autoCamTargetPos = backPos
+			S.autoCamSnapUntil = os.clock() + AUTO_CAMERA_SNAP_DURATION
+			return
+		end
+	end
+
+	if typeof(lookPos) == "Vector3" then
+		S.autoCamTargetPos = lookPos + Vector3.new(0, 12, 0)
+		S.autoCamSnapUntil = os.clock() + AUTO_CAMERA_SNAP_DURATION
+	end
+end
+
+local function updateAutoCamSnap(now)
+	if not S.autoCameraEnabled or S.freeCamEnabled or now > S.autoCamSnapUntil or typeof(S.autoCamTargetPos) ~= "Vector3" then return end
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local cPos = cam.CFrame.Position
+	local diff = S.autoCamTargetPos - cPos
+	if diff.Magnitude < 0.05 then return end
+
+	local targetCf = CFrame.lookAt(cPos, S.autoCamTargetPos)
+	if S.autoCamMode == "UP" then
+		targetCf = targetCf * CFrame.Angles(AUTO_CAMERA_UPWARD_PITCH, 0, 0)
+	end
+	cam.CFrame = cam.CFrame:Lerp(targetCf, AUTO_CAMERA_LERP_ALPHA)
+end
+
+-- =========================================================
+-- 360度 Free Camera（スマホタッチ回転・昇降対応＋死亡後自動復帰）
+-- =========================================================
+local function setFreeCamInputBlock(blocked)
+	if S.isFreeCamInputBlocked == blocked then
+		return
+	end
+	S.isFreeCamInputBlocked = blocked
+	if blocked and not IS_MOBILE then
+		pcall(function()
+			ContextActionService:BindActionAtPriority(
+				FREE_CAM_BLOCK_ACTION,
+				function()
+					return Enum.ContextActionResult.Sink
+				end,
+				false,
+				Enum.ContextActionPriority.High.Value + 1000,
+				table.unpack(FREE_CAM_BLOCK_KEYS)
+			)
+		end)
+	elseif not blocked then
+		pcall(function()
+			ContextActionService:UnbindAction(FREE_CAM_BLOCK_ACTION)
+		end)
+	end
+end
+
+local function isFreeCamLooking()
+	if IS_MOBILE then
+		return S.freeCamEnabled
+	end
+	return UserInputService:IsKeyDown(FREE_CAM_LOOK_KEY_1) or UserInputService:IsKeyDown(FREE_CAM_LOOK_KEY_2)
+end
+
+local function setFreeCamMouseLock(locked)
+	if IS_MOBILE then
+		locked = false
+	end
+	if S.isCamMouseLocked == locked then
+		return
+	end
+	S.isCamMouseLocked = locked
+	pcall(function()
+		UserInputService.MouseBehavior = locked
+			and Enum.MouseBehavior.LockCurrentPosition
+			or Enum.MouseBehavior.Default
+	end)
+end
+
+local function syncAnglesFromCamera(cam)
+	local look = cam.CFrame.LookVector
+	S.freeCamYaw = math.atan2(-look.X, -look.Z)
+	S.freeCamPitch = math.asin(math.clamp(look.Y, -0.99, 0.99))
+end
+
+local function enterFreeCam(keepExistingPos)
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	if cam.CameraType ~= Enum.CameraType.Scriptable then
+		S.savedCamType = Enum.CameraType.Custom
+		cam.CameraType = Enum.CameraType.Scriptable
+	end
+	if not keepExistingPos or not S.freeCamPos then
+		local rp = getRootPart()
+		S.freeCamPos = rp and (rp.Position + Vector3.new(0, 6, 10)) or cam.CFrame.Position
+		syncAnglesFromCamera(cam)
+	end
+	cam.FieldOfView = S.currentFov
+	setFreeCamInputBlock(true)
+	if UI.FreeCamPad then
+		UI.FreeCamPad.Visible = true
+	end
+end
+
+local function exitFreeCam()
+	S.freeCamPos = nil
+	S.freeCamVerticalDir = 0
+	setFreeCamInputBlock(false)
+	setFreeCamMouseLock(false)
+	if UI.FreeCamPad then
+		UI.FreeCamPad.Visible = false
+	end
+	local cam = workspace.CurrentCamera
+	if cam then
+		cam.CameraType = S.savedCamType or Enum.CameraType.Custom
+		cam.FieldOfView = S.currentFov
+	end
+	S.savedCamType = nil
+end
+
+local function ensureFreeCamAfterDeath(now)
+	if not S.freeCamEnabled then return end
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local needsRestore = (cam.CameraType ~= Enum.CameraType.Scriptable) or ((not IS_MOBILE) and (not S.isFreeCamInputBlocked))
+	if needsRestore and now >= S.freeCamRecoverCooldown then
+		S.freeCamRecoverCooldown = now + 0.15
+		enterFreeCam(true)
+	end
+end
+
+local function updateFreeCam(dt, now)
+	if not S.freeCamEnabled then
+		setFreeCamInputBlock(false)
+		setFreeCamMouseLock(false)
+		return
+	end
+	ensureFreeCamAfterDeath(now)
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	if cam.CameraType ~= Enum.CameraType.Scriptable then
+		cam.CameraType = Enum.CameraType.Scriptable
+	end
+	if not S.freeCamPos then
+		S.freeCamPos = cam.CFrame.Position
+		syncAnglesFromCamera(cam)
+	end
+
+	setFreeCamMouseLock(isFreeCamLooking())
+
+	local rotCf = CFrame.fromOrientation(S.freeCamPitch, S.freeCamYaw, 0)
+	local fwd = rotCf.LookVector
+	local rgt = rotCf.RightVector
+
+	local mv = Vector3.zero
+	if UserInputService:IsKeyDown(Enum.KeyCode.W) then mv += fwd end
+	if UserInputService:IsKeyDown(Enum.KeyCode.S) then mv -= fwd end
+	if UserInputService:IsKeyDown(Enum.KeyCode.D) then mv += rgt end
+	if UserInputService:IsKeyDown(Enum.KeyCode.A) then mv -= rgt end
+	if UserInputService:IsKeyDown(Enum.KeyCode.E) or UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+		mv += Vector3.yAxis
+	end
+	if UserInputService:IsKeyDown(FREE_CAM_DOWN_KEY) or UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+		mv -= Vector3.yAxis
+	end
+
+	-- スマホのサムスティック＆UP/DOWNボタン入力を反映
+	local hum = getHumanoid()
+	if hum and hum.MoveDirection.Magnitude > 0.05 then
+		local camFlatFwd = Vector3.new(fwd.X, 0, fwd.Z)
+		local camFlatRgt = Vector3.new(rgt.X, 0, rgt.Z)
+		if camFlatFwd.Magnitude > 1e-3 and camFlatRgt.Magnitude > 1e-3 then
+			camFlatFwd = camFlatFwd.Unit
+			camFlatRgt = camFlatRgt.Unit
+			local forwardAmt = hum.MoveDirection:Dot(camFlatFwd)
+			local rightAmt = hum.MoveDirection:Dot(camFlatRgt)
+			mv += fwd * forwardAmt + rgt * rightAmt
+		end
+	end
+	if S.freeCamVerticalDir ~= 0 then
+		mv += Vector3.yAxis * S.freeCamVerticalDir
+	end
+
+	if mv.Magnitude > 1e-4 then
+		local spd = FREE_CAM_SPEED * (UserInputService:IsKeyDown(FREE_CAM_BOOST_KEY) and FREE_CAM_BOOST_MULT or 1)
+		S.freeCamPos += mv.Unit * spd * dt
+	end
+
+	cam.CFrame = CFrame.new(S.freeCamPos) * rotCf
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+	task.defer(function()
+		if S.freeCamEnabled then
+			enterFreeCam(true)
+		end
+	end)
+end)
+
+local function getPingSeconds(now)
+	if (now - S.lastPingSampleClock) < 0.25 then return S.cachedPing end
+	S.lastPingSampleClock = now
+	if not S.dataPingItem then
+		pcall(function() S.dataPingItem = Stats.Network.ServerStatsItem["Data Ping"] end)
+	end
+	if S.dataPingItem then
+		local ok, ms = pcall(function() return S.dataPingItem:GetValue() end)
+		if ok and type(ms) == "number" then
+			S.cachedPing = math.clamp(ms / 1000, 0.01, 0.50)
+		end
+	end
+	return S.cachedPing
+end
+
+local function getBallVelocity(ball)
+	local z = ball:FindFirstChild("zoomies")
+	if z and (z:IsA("VectorForce") or z.VectorVelocity) then return z.VectorVelocity end
+	return ball.AssemblyLinearVelocity
+end
+
+local function isTargetingMe(ball)
+	local tAttr = ball:GetAttribute("target")
+	if tAttr ~= nil then return tostring(tAttr) == LocalPlayer.Name end
+	local hl = ball:FindFirstChildWhichIsA("Highlight", true) or (ball.Parent and ball.Parent ~= BallsFolder and ball.Parent:FindFirstChildWhichIsA("Highlight", true))
+	if not hl or not hl.Enabled then return false end
+	local c = hl.FillColor
+	return (c.R > 0.75 and c.G < 0.25 and c.B < 0.25)
+end
+
+-- =========================================================
+-- スマホ（タップ）＆PC（Fキー）両対応パリー入力送出
+-- =========================================================
+local function getSafeTapScreenPoint()
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+	-- UIやサムスティックを避けた画面右上寄り（空いている領域）をタップ
+	return math.floor(vp.X * 0.78), math.floor(vp.Y * 0.34)
+end
+
+local function releaseParryInput()
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(false, TARGET_KEY, false, game)
+	end)
+	if IS_MOBILE or S.tapParryEnabled then
+		local tx, ty = getSafeTapScreenPoint()
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, false, game, 1)
+		end)
+		pcall(function()
+			VirtualInputManager:SendTouchEvent(99, Enum.UserInputState.End.Value, tx, ty)
+		end)
+	end
+end
+
+local function fireSingleParry(customGap, snapLookPos)
+	local now = os.clock()
+	if (now - S.lastFireClock) < (customGap or MIN_SHOT_GAP) then return false end
+	if S.isPressingKey then
+		releaseParryInput()
+		S.isPressingKey = false
+	end
+	S.keyPressToken += 1
+	local tok = S.keyPressToken
+	S.isPressingKey = true
+	S.lastFireClock = now
+	if snapLookPos then
+		triggerAutoCamSnap(snapLookPos)
+	end
+	task.spawn(function()
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, TARGET_KEY, false, game)
+		end)
+		if IS_MOBILE or S.tapParryEnabled then
+			local tx, ty = getSafeTapScreenPoint()
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, true, game, 1)
+			end)
+			pcall(function()
+				VirtualInputManager:SendTouchEvent(99, Enum.UserInputState.Begin.Value, tx, ty)
+			end)
+		end
+		task.wait(KEY_HOLD_TIME)
+		if S.keyPressToken == tok then
+			releaseParryInput()
+			S.isPressingKey = false
+		end
+	end)
+	return true
+end
+
+local function tryDuelApproachAndAbility(now, rootPart, hum, enemyPos)
+	if not enemyPos or not rootPart or not hum then
+		return false
+	end
+	local toEnemy = enemyPos - rootPart.Position
+	local flatVec = Vector3.new(toEnemy.X, 0, toEnemy.Z)
+	local dist = flatVec.Magnitude
+	local dir = flatVec.Magnitude > 1e-3 and flatVec.Unit or Vector3.new(0, 0, -1)
+
+	if dist > DUEL_APPROACH_STANDOFF_MAX then
+		local desiredStandoff = rng:NextNumber(DUEL_APPROACH_STANDOFF_MIN, DUEL_APPROACH_STANDOFF_MAX)
+		local strafeSign = (rng:NextNumber() < 0.5) and -1 or 1
+		local perp = Vector3.new(-dir.Z, 0, dir.X) * (strafeSign * rng:NextNumber(3.5, 8.0))
+		local approachGoal = enemyPos - dir * desiredStandoff + perp
+		S.humanMoveTarget = approachGoal
+		hum:MoveTo(approachGoal)
+	elseif dist < DUEL_APPROACH_STANDOFF_MIN then
+		local retreatDist = (DUEL_APPROACH_STANDOFF_MIN - dist) + rng:NextNumber(6.0, 10.0)
+		local perp = Vector3.new(-dir.Z, 0, dir.X) * (S.evadeStrafeSign * rng:NextNumber(2.0, 5.0))
+		local retreatGoal = rootPart.Position - dir * retreatDist + perp
+		S.humanMoveTarget = retreatGoal
+		hum:MoveTo(retreatGoal)
+	end
+
+	if (now - S.lastDuelAbilityClock) >= DUEL_ABILITY_COOLDOWN and dist <= DUEL_ABILITY_TRIGGER_DIST then
+		S.lastDuelAbilityClock = now
+		task.spawn(function()
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, DUEL_ABILITY_KEY, false, game)
+			end)
+			task.wait(0.03)
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(false, DUEL_ABILITY_KEY, false, game)
+			end)
+		end)
+	end
+
+	return true
+end
+
+local function stopHumanMovement()
+	S.humanMoveTarget = nil
+	S.humanHomePos = nil
+	local hum, rp = getHumanoid(), getRootPart()
+	if hum and rp then hum:MoveTo(rp.Position) end
+end
+
+local function triggerHumanDoubleJump()
+	if S.isDoubleJumping or not S.humanMoveEnabled or not isMyCharacterInAlive() then return end
+	local hum = getHumanoid()
+	if not hum or hum.Health <= 0 then return end
+	S.isDoubleJumping = true
+	task.spawn(function()
+		for step = 1, 2 do
+			if S.humanMoveEnabled and isMyCharacterInAlive() and hum.Parent then
+				hum.Jump = true
+				pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
+				task.wait(0.03)
+				pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
+			end
+			if step == 1 then task.wait(rng:NextNumber(0.18, 0.34)) end
+		end
+		task.wait(0.25)
+		S.isDoubleJumping = false
+	end)
+end
+
+local function updateHumanMovement(now, rootPart, isTargetedNow)
+	if not S.humanMoveEnabled or not rootPart then return end
+	if not isMyCharacterInAlive() then
+		S.humanMoveTarget = nil
+		S.humanHomePos = nil
+		return
+	end
+	local hum = getHumanoid()
+	if not hum or hum.Health <= 0 then return end
+
+	-- スマホのサムスティック手動操作中も検知して優先する
+	if hum.MoveDirection.Magnitude > 0.15 and not S.humanMoveTarget then
+		S.lastManualInputClock = now
+	end
+	if (now - S.lastManualInputClock) < 1.2 then
+		S.humanHomePos = rootPart.Position
+		return
+	end
+
+	-- 1v1時は専用の間合い調整＆Q発動ロジック（ジャンプも挟む）
+	local _, duelEnemyPos = getAliveDuelOpponent()
+	if duelEnemyPos then
+		tryDuelApproachAndAbility(now, rootPart, hum, duelEnemyPos)
+		if now >= S.nextJumpDecisionClock then
+			if rng:NextNumber() < (isTargetedNow and 0.62 or 0.38) then triggerHumanDoubleJump() end
+			S.nextJumpDecisionClock = now + rng:NextNumber(1.1, 2.8)
+		end
+		return
+	end
+
+	-- 近づいてくるプレイヤーがいたら止まらず動き続けて一定距離を保つ（ジャンプはOK）
+	local pushDir, closestThreatDist = getNearbyThreatPushVector(rootPart.Position, HUMAN_KEEP_DISTANCE)
+	if pushDir then
+		if now >= S.nextEvadeUpdateClock then
+			if rng:NextNumber() < 0.35 then
+				S.evadeStrafeSign = -S.evadeStrafeSign
+			end
+			S.nextEvadeUpdateClock = now + rng:NextNumber(0.28, 0.55)
+		end
+		local perp = Vector3.new(-pushDir.Z, 0, pushDir.X) * (S.evadeStrafeSign * 0.32)
+		local evadeDir = (pushDir + perp).Unit
+		local stepDist = math.max((HUMAN_SAFE_BUFFER - closestThreatDist) + 6, 12)
+		local evadeGoal = rootPart.Position + evadeDir * stepDist
+		S.humanMoveTarget = evadeGoal
+		S.humanHomePos = evadeGoal
+		hum:MoveTo(evadeGoal)
+		S.nextMoveDecisionClock = now + rng:NextNumber(0.20, 0.45)
+
+		if now >= S.nextJumpDecisionClock then
+			if rng:NextNumber() < (isTargetedNow and 0.65 or 0.42) then triggerHumanDoubleJump() end
+			S.nextJumpDecisionClock = now + rng:NextNumber(1.0, 2.5)
+		end
+		return
+	end
+
+	-- 普段（近くに敵がいないとき）はランダムで立ち止まったり徘徊したりする
+	if not S.humanHomePos or (rootPart.Position - S.humanHomePos).Magnitude > 65 then
+		S.humanHomePos = rootPart.Position
+	end
+	if now >= S.nextMoveDecisionClock then
+		if rng:NextNumber() < 0.24 and not isTargetedNow then
+			S.humanMoveTarget = nil
+			hum:MoveTo(rootPart.Position)
+			S.nextMoveDecisionClock = now + rng:NextNumber(0.35, 0.95)
+		else
+			local ang, dst = rng:NextNumber(0, math.pi * 2), rng:NextNumber(8, 22)
+			local cand = S.humanHomePos + Vector3.new(math.cos(ang) * dst, 0, math.sin(ang) * dst)
+			S.humanMoveTarget = cand
+			hum:MoveTo(cand)
+			S.nextMoveDecisionClock = now + rng:NextNumber(0.45, 1.35)
+		end
+	elseif S.humanMoveTarget then
+		local flat = Vector3.new(S.humanMoveTarget.X - rootPart.Position.X, 0, S.humanMoveTarget.Z - rootPart.Position.Z).Magnitude
+		if flat < 2.2 then S.humanMoveTarget = nil; S.nextMoveDecisionClock = now + rng:NextNumber(0.15, 0.55) end
+	end
+	if now >= S.nextJumpDecisionClock then
+		if rng:NextNumber() < (isTargetedNow and 0.62 or 0.38) then triggerHumanDoubleJump() end
+		S.nextJumpDecisionClock = now + rng:NextNumber(1.1, 2.8)
+	end
+end
+
+local RangeRingFolder = Instance.new("Folder")
+RangeRingFolder.Name = "NKHubDetectionRangeVisual"
+RangeRingFolder.Parent = UiParent
+
+local RangeRing = Instance.new("CylinderHandleAdornment")
+RangeRing.Name = "DetectionRadiusRing"
+RangeRing.Height = 0.25
+RangeRing.InnerRadius = 0
+RangeRing.Radius = MIN_TRIGGER_DIST
+RangeRing.Color3 = Color3.fromRGB(56, 152, 255)
+RangeRing.Transparency = 0.78
+RangeRing.ZIndex = 2
+RangeRing.AlwaysOnTop = false
+RangeRing.Visible = false
+RangeRing.Parent = RangeRingFolder
+
+local function updateRangeVisual(rootPart, radius, stressRatio)
+	if not S.rangeVisualEnabled or not S.enabled or not rootPart then
+		RangeRing.Visible = false; S.lastRingRadius = -1; return
+	end
+	local r = math.floor(math.clamp(radius, 6, BOOST_MAX_TRIGGER_DIST) + 0.5)
+	local sb = math.floor(math.clamp(stressRatio, 0, 1) * 10 + 0.5)
+	RangeRing.Adornee = rootPart
+	RangeRing.CFrame = CFrame.new(0, -2.4, 0) * CFrame.Angles(math.rad(90), 0, 0)
+	if r ~= S.lastRingRadius then
+		S.lastRingRadius = r; RangeRing.InnerRadius = math.max(r - 1.0, 0); RangeRing.Radius = r
+	end
+	if sb ~= S.lastRingStressBucket then
+		S.lastRingStressBucket = sb
+		local st = sb / 10
+		RangeRing.Color3 = Color3.fromRGB(
+			math.floor(math.clamp(56 + st * 199, 56, 255)),
+			math.floor(math.clamp(152 - st * 65, 80, 152)),
+			math.floor(math.clamp(255 - st * 195, 60, 255))
+		)
+	end
+	RangeRing.Visible = true
+end
+
+local friendCache = {}
+local function updatePlayerTag(player, character)
+	if not character then return end
+	local existing = character:FindFirstChild("NKHubPlayerTag")
+	if not S.espEnabled then
+		if existing then existing:Destroy() end
+		return
+	end
+	local adornee = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+	if not adornee then return end
+	if not existing then
+		existing = Instance.new("BillboardGui")
+		existing.Name = "NKHubPlayerTag"
+		existing.Size = UDim2.new(0, 320, 0, 60)
+		existing.StudsOffset = Vector3.new(0, 3.5, 0)
+		existing.AlwaysOnTop = true
+		existing.MaxDistance = 350
+		existing.Parent = character
+
+		local ab = Instance.new("TextLabel")
+		ab.Name = "AbilityLabel"
+		ab.Size = UDim2.new(1, 0, 0, 32)
+		ab.BackgroundTransparency = 1
+		ab.TextSize = 22
+		ab.Font = Enum.Font.GothamBlack
+		ab.TextStrokeTransparency = 0
+		ab.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+		ab.Parent = existing
+
+		local nm = Instance.new("TextLabel")
+		nm.Name = "NameLabel"
+		nm.Size = UDim2.new(1, 0, 0, 22)
+		nm.Position = UDim2.new(0, 0, 0, 33)
+		nm.BackgroundTransparency = 1
+		nm.TextSize = 13
+		nm.Font = Enum.Font.GothamBold
+		nm.TextStrokeTransparency = 0.1
+		nm.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+		nm.Parent = existing
+	end
+	existing.Adornee = adornee
+	if friendCache[player.UserId] == nil then
+		local ok, res = pcall(function() return LocalPlayer:IsFriendsWith(player.UserId) end)
+		friendCache[player.UserId] = ok and (res == true) or false
+	end
+	local isFriend = friendCache[player.UserId]
+	local attr = player:GetAttribute("EquippedAbility")
+	local abText = (attr == nil or tostring(attr) == "") and "None" or tostring(attr)
+	local abLbl = existing:FindFirstChild("AbilityLabel")
+	local nmLbl = existing:FindFirstChild("NameLabel")
+	if abLbl then
+		abLbl.Text = "[" .. abText .. "]"
+		abLbl.TextColor3 = abText == "None" and Color3.fromRGB(160, 160, 160) or (isFriend and Color3.fromRGB(255, 220, 50) or Color3.fromRGB(255, 75, 75))
+	end
+	if nmLbl then
+		nmLbl.Text = isFriend and ("★ [FRIEND] " .. player.DisplayName) or player.DisplayName
+		nmLbl.TextColor3 = isFriend and Color3.fromRGB(90, 255, 160) or Color3.fromRGB(230, 230, 230)
+	end
+end
+
+local function refreshAllTags()
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= LocalPlayer and p.Character then updatePlayerTag(p, p.Character) end
+	end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	if p ~= LocalPlayer then
+		p.CharacterAdded:Connect(function(c) task.defer(function() updatePlayerTag(p, c) end) end)
+		p:GetAttributeChangedSignal("EquippedAbility"):Connect(function() if p.Character then updatePlayerTag(p, p.Character) end end)
+		if p.Character then updatePlayerTag(p, p.Character) end
+	end
+end
+Players.PlayerAdded:Connect(function(p)
+	p.CharacterAdded:Connect(function(c) task.defer(function() updatePlayerTag(p, c) end) end)
+	p:GetAttributeChangedSignal("EquippedAbility"):Connect(function() if p.Character then updatePlayerTag(p, p.Character) end end)
+end)
+
+task.spawn(function()
+	local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage:WaitForChild("Remotes", 15)
+	if not remotesFolder then return end
+	local function bind(obj)
+		if not obj then return end
+		local fn = function()
+			S.parrySuccessCount += 1
+			S.keyPressToken += 1
+			releaseParryInput()
+			S.isPressingKey = false
+			for ball, st in pairs(S.ballStates) do
+				if st.isCurrentlyTargeted then
+					st.firedThisCycle = true
+					if ball and ball.Parent then triggerAutoCamSnap(resolveUpwardJudgmentPos(ball)) end
+				end
+			end
+		end
+		if obj:IsA("RemoteEvent") then obj.OnClientEvent:Connect(fn)
+		elseif obj:IsA("BindableEvent") then obj.Event:Connect(fn) end
+	end
+	bind(remotesFolder:FindFirstChild("ParrySuccess"))
+	remotesFolder.ChildAdded:Connect(function(c) if c.Name == "ParrySuccess" then bind(c) end end)
+end)
+
+-- =========================================================
+-- スマホ対応リッチUIビルダー
+-- =========================================================
+local function switchTab(tabId)
+	for id, page in pairs(UI.pages) do
+		page.Visible = (id == tabId)
+	end
+	for id, b in pairs(UI.navButtons) do
+		local active = (id == tabId)
+		b.frame.BackgroundColor3 = active and Color3.fromRGB(20, 46, 72) or THEME.bgCardAlt
+		b.stroke.Color = active and THEME.cyan or THEME.borderDim
+		b.icon.TextColor3 = active and THEME.cyan or THEME.textSub
+		b.text.TextColor3 = active and THEME.textMain or THEME.textSub
+	end
+end
+
+local function buildMobileFloatingControls(sg)
+	-- スマホ用: 手動 TAP PARRY ボタン（ドラッグ移動可）
+	local tapBtn = Instance.new("TextButton")
+	tapBtn.Name = "MobileTapParryBtn"
+	tapBtn.Size = UDim2.new(0, 74, 0, 74)
+	tapBtn.Position = UDim2.new(1, -96, 0.5, -90)
+	tapBtn.BackgroundColor3 = Color3.fromRGB(16, 44, 68)
+	tapBtn.BackgroundTransparency = 0.15
+	tapBtn.BorderSizePixel = 0
+	tapBtn.Text = "TAP\nPARRY"
+	tapBtn.TextColor3 = THEME.cyan
+	tapBtn.TextSize = 13
+	tapBtn.Font = Enum.Font.GothamBlack
+	tapBtn.Visible = IS_MOBILE
+	tapBtn.Parent = sg
+	Instance.new("UICorner", tapBtn).CornerRadius = UDim.new(1, 0)
+	local tStroke = Instance.new("UIStroke", tapBtn)
+	tStroke.Color = THEME.cyan
+	tStroke.Thickness = 2
+	UI.MobileTapBtn = tapBtn
+
+	tapBtn.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			fireSingleParry(0.02, resolveUpwardJudgmentPos(nil))
+		end
+	end)
+
+	-- スマホ用: Free Cam UP / DOWN 昇降パッド
+	local pad = Instance.new("Frame")
+	pad.Name = "FreeCamVerticalPad"
+	pad.Size = UDim2.new(0, 56, 0, 118)
+	pad.Position = UDim2.new(1, -78, 0.5, 4)
+	pad.BackgroundColor3 = THEME.bgPanel
+	pad.BackgroundTransparency = 0.2
+	pad.BorderSizePixel = 0
+	pad.Visible = false
+	pad.Parent = sg
+	Instance.new("UICorner", pad).CornerRadius = UDim.new(0, 10)
+	Instance.new("UIStroke", pad).Color = THEME.amber
+	UI.FreeCamPad = pad
+
+	local upBtn = Instance.new("TextButton")
+	upBtn.Size = UDim2.new(1, -8, 0, 52)
+	upBtn.Position = UDim2.new(0, 4, 0, 4)
+	upBtn.BackgroundColor3 = THEME.bgCard
+	upBtn.BorderSizePixel = 0
+	upBtn.Text = "▲\nUP"
+	upBtn.TextColor3 = THEME.amber
+	upBtn.TextSize = 11
+	upBtn.Font = Enum.Font.GothamBlack
+	upBtn.Parent = pad
+	Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 8)
+
+	local dnBtn = Instance.new("TextButton")
+	dnBtn.Size = UDim2.new(1, -8, 0, 52)
+	dnBtn.Position = UDim2.new(0, 4, 0, 62)
+	dnBtn.BackgroundColor3 = THEME.bgCard
+	dnBtn.BorderSizePixel = 0
+	dnBtn.Text = "DN\n▼"
+	dnBtn.TextColor3 = THEME.amber
+	dnBtn.TextSize = 11
+	dnBtn.Font = Enum.Font.GothamBlack
+	dnBtn.Parent = pad
+	Instance.new("UICorner", dnBtn).CornerRadius = UDim.new(0, 8)
+
+	upBtn.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			S.freeCamVerticalDir = 1
+		end
+	end)
+	upBtn.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			if S.freeCamVerticalDir == 1 then S.freeCamVerticalDir = 0 end
+		end
+	end)
+
+	dnBtn.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			S.freeCamVerticalDir = -1
+		end
+	end)
+	dnBtn.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+			if S.freeCamVerticalDir == -1 then S.freeCamVerticalDir = 0 end
+		end
+	end)
+end
+
+local function buildTopAndNav(mf)
+	local top = Instance.new("Frame")
+	top.Name = "TopBar"
+	top.Size = UDim2.new(1, -14, 0, 46)
+	top.Position = UDim2.new(0, 7, 0, 7)
+	top.BackgroundColor3 = THEME.bgPanel
+	top.BorderSizePixel = 0
+	top.Parent = mf
+	Instance.new("UICorner", top).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", top).Color = THEME.borderDim
+	UI.TopBar = top
+
+	local badge = Instance.new("Frame")
+	badge.Size = UDim2.new(0, 32, 0, 32)
+	badge.Position = UDim2.new(0, 8, 0.5, -16)
+	badge.BackgroundColor3 = Color3.fromRGB(16, 44, 68)
+	badge.BorderSizePixel = 0
+	badge.Parent = top
+	Instance.new("UICorner", badge).CornerRadius = UDim.new(0, 6)
+	Instance.new("UIStroke", badge).Color = THEME.cyan
+
+	local bIcon = Instance.new("TextLabel")
+	bIcon.Size = UDim2.new(1, 0, 1, 0)
+	bIcon.BackgroundTransparency = 1
+	bIcon.Text = "◈"
+	bIcon.TextColor3 = THEME.cyan
+	bIcon.TextSize = 17
+	bIcon.Font = Enum.Font.GothamBold
+	bIcon.Parent = badge
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(0, 200, 0, 20)
+	title.Position = UDim2.new(0, 46, 0, 4)
+	title.BackgroundTransparency = 1
+	title.Text = IS_MOBILE and "NK HUB · MOBILE" or "NK HUB · TOUCH/PC"
+	title.TextColor3 = THEME.textMain
+	title.TextSize = 14
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Font = Enum.Font.GothamBlack
+	title.Parent = top
+
+	local sub = Instance.new("TextLabel")
+	sub.Size = UDim2.new(0, 360, 0, 14)
+	sub.Position = UDim2.new(0, 46, 0, 25)
+	sub.BackgroundTransparency = 1
+	sub.Text = "TAP PARRY · UP/BACK SNAP · KEEP DIST & 1V1 Q"
+	sub.TextColor3 = THEME.cyanSoft
+	sub.TextSize = 9
+	sub.TextXAlignment = Enum.TextXAlignment.Left
+	sub.Font = Enum.Font.RobotoMono
+	sub.Parent = top
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.new(0, 28, 0, 28)
+	minBtn.Position = UDim2.new(1, -66, 0.5, -14)
+	minBtn.BackgroundColor3 = THEME.bgCard
+	minBtn.BorderSizePixel = 0
+	minBtn.Text = "—"
+	minBtn.TextColor3 = THEME.textSub
+	minBtn.TextSize = 12
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.Parent = top
+	Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 5)
+	Instance.new("UIStroke", minBtn).Color = THEME.borderDim
+	UI.MinBtn = minBtn
+
+	local clsBtn = Instance.new("TextButton")
+	clsBtn.Size = UDim2.new(0, 28, 0, 28)
+	clsBtn.Position = UDim2.new(1, -34, 0.5, -14)
+	clsBtn.BackgroundColor3 = THEME.bgCard
+	clsBtn.BorderSizePixel = 0
+	clsBtn.Text = "✕"
+	clsBtn.TextColor3 = THEME.textSub
+	clsBtn.TextSize = 12
+	clsBtn.Font = Enum.Font.GothamBold
+	clsBtn.Parent = top
+	Instance.new("UICorner", clsBtn).CornerRadius = UDim.new(0, 5)
+	Instance.new("UIStroke", clsBtn).Color = THEME.borderDim
+	UI.CloseBtn = clsBtn
+
+	local body = Instance.new("Frame")
+	body.Name = "BodyHolder"
+	body.Size = UDim2.new(1, -14, 1, -60)
+	body.Position = UDim2.new(0, 7, 0, 56)
+	body.BackgroundTransparency = 1
+	body.Parent = mf
+	UI.BodyHolder = body
+
+	local nav = Instance.new("Frame")
+	nav.Size = UDim2.new(0, 92, 1, 0)
+	nav.BackgroundColor3 = THEME.bgPanel
+	nav.BorderSizePixel = 0
+	nav.Parent = body
+	Instance.new("UICorner", nav).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", nav).Color = THEME.borderDim
+
+	local items = {
+		{ id = "MAIN", label = "MAIN", icon = "◎" },
+		{ id = "VISUALS", label = "VISUALS", icon = "◈" },
+		{ id = "SYSTEM", label = "SYSTEM", icon = "⚙" },
+	}
+	for idx, it in ipairs(items) do
+		local bf = Instance.new("TextButton")
+		bf.Size = UDim2.new(1, -10, 0, 48)
+		bf.Position = UDim2.new(0, 5, 0, 7 + (idx - 1) * 54)
+		bf.BackgroundColor3 = THEME.bgCardAlt
+		bf.BorderSizePixel = 0
+		bf.Text = ""
+		bf.AutoButtonColor = false
+		bf.Parent = nav
+		Instance.new("UICorner", bf).CornerRadius = UDim.new(0, 6)
+		local bs = Instance.new("UIStroke", bf)
+		bs.Color = THEME.borderDim
+
+		local ic = Instance.new("TextLabel")
+		ic.Size = UDim2.new(1, 0, 0, 20)
+		ic.Position = UDim2.new(0, 0, 0, 4)
+		ic.BackgroundTransparency = 1
+		ic.Text = it.icon
+		ic.TextColor3 = THEME.textSub
+		ic.TextSize = 14
+		ic.Font = Enum.Font.GothamBold
+		ic.Parent = bf
+
+		local tx = Instance.new("TextLabel")
+		tx.Size = UDim2.new(1, -4, 0, 15)
+		tx.Position = UDim2.new(0, 2, 0, 26)
+		tx.BackgroundTransparency = 1
+		tx.Text = it.label
+		tx.TextColor3 = THEME.textSub
+		tx.TextSize = 9
+		tx.Font = Enum.Font.GothamBold
+		tx.Parent = bf
+
+		UI.navButtons[it.id] = { frame = bf, stroke = bs, icon = ic, text = tx }
+		bf.MouseButton1Click:Connect(function() switchTab(it.id) end)
+	end
+end
+
+local function buildMainLeft(mainPage)
+	local left = Instance.new("Frame")
+	left.Size = UDim2.new(0.49, -3, 1, 0)
+	left.BackgroundTransparency = 1
+	left.Parent = mainPage
+
+	local autoCard = Instance.new("Frame")
+	autoCard.Size = UDim2.new(1, 0, 0, 58)
+	autoCard.BackgroundColor3 = THEME.bgCard
+	autoCard.BorderSizePixel = 0
+	autoCard.Parent = left
+	Instance.new("UICorner", autoCard).CornerRadius = UDim.new(0, 8)
+	UI.AutoCardStroke = Instance.new("UIStroke", autoCard)
+	UI.AutoCardStroke.Color = THEME.green
+
+	local autoT = Instance.new("TextLabel")
+	autoT.Size = UDim2.new(0.7, 0, 0, 18)
+	autoT.Position = UDim2.new(0, 10, 0, 6)
+	autoT.BackgroundTransparency = 1
+	autoT.Text = "AUTO PARRY (TAP)"
+	autoT.TextColor3 = THEME.textMain
+	autoT.TextSize = 12
+	autoT.TextXAlignment = Enum.TextXAlignment.Left
+	autoT.Font = Enum.Font.GothamBlack
+	autoT.Parent = autoCard
+
+	UI.StatusLabel = Instance.new("TextLabel")
+	UI.StatusLabel.Size = UDim2.new(0.75, 0, 0, 16)
+	UI.StatusLabel.Position = UDim2.new(0, 10, 0, 30)
+	UI.StatusLabel.BackgroundTransparency = 1
+	UI.StatusLabel.Text = "STATUS: ACTIVE (ON)"
+	UI.StatusLabel.TextColor3 = THEME.greenGlow
+	UI.StatusLabel.TextSize = 10
+	UI.StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	UI.StatusLabel.Font = Enum.Font.RobotoMono
+	UI.StatusLabel.Parent = autoCard
+
+	UI.TogglePill = Instance.new("TextButton")
+	UI.TogglePill.Size = UDim2.new(0, 50, 0, 26)
+	UI.TogglePill.Position = UDim2.new(1, -58, 0.5, -13)
+	UI.TogglePill.BackgroundColor3 = THEME.green
+	UI.TogglePill.BorderSizePixel = 0
+	UI.TogglePill.Text = ""
+	UI.TogglePill.AutoButtonColor = false
+	UI.TogglePill.Parent = autoCard
+	Instance.new("UICorner", UI.TogglePill).CornerRadius = UDim.new(1, 0)
+
+	UI.ToggleKnob = Instance.new("Frame")
+	UI.ToggleKnob.Size = UDim2.new(0, 20, 0, 20)
+	UI.ToggleKnob.Position = UDim2.new(1, -23, 0.5, -10)
+	UI.ToggleKnob.BackgroundColor3 = THEME.textMain
+	UI.ToggleKnob.BorderSizePixel = 0
+	UI.ToggleKnob.Parent = UI.TogglePill
+	Instance.new("UICorner", UI.ToggleKnob).CornerRadius = UDim.new(1, 0)
+
+	local succCard = Instance.new("Frame")
+	succCard.Size = UDim2.new(1, 0, 0, 34)
+	succCard.Position = UDim2.new(0, 0, 0, 63)
+	succCard.BackgroundColor3 = THEME.bgCard
+	succCard.BorderSizePixel = 0
+	succCard.Parent = left
+	Instance.new("UICorner", succCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", succCard).Color = THEME.borderDim
+
+	local succT = Instance.new("TextLabel")
+	succT.Size = UDim2.new(0.6, 0, 1, 0)
+	succT.Position = UDim2.new(0, 10, 0, 0)
+	succT.BackgroundTransparency = 1
+	succT.Text = "PARRY SUCCESS:"
+	succT.TextColor3 = THEME.textSub
+	succT.TextSize = 10
+	succT.TextXAlignment = Enum.TextXAlignment.Left
+	succT.Font = Enum.Font.GothamBold
+	succT.Parent = succCard
+
+	UI.SuccessValue = Instance.new("TextLabel")
+	UI.SuccessValue.Size = UDim2.new(0.35, -10, 1, 0)
+	UI.SuccessValue.Position = UDim2.new(0.62, 0, 0, 0)
+	UI.SuccessValue.BackgroundTransparency = 1
+	UI.SuccessValue.Text = "0"
+	UI.SuccessValue.TextColor3 = THEME.cyan
+	UI.SuccessValue.TextSize = 16
+	UI.SuccessValue.TextXAlignment = Enum.TextXAlignment.Right
+	UI.SuccessValue.Font = Enum.Font.GothamBlack
+	UI.SuccessValue.Parent = succCard
+
+	local ringCard = Instance.new("Frame")
+	ringCard.Size = UDim2.new(1, 0, 0, 70)
+	ringCard.Position = UDim2.new(0, 0, 0, 102)
+	ringCard.BackgroundColor3 = THEME.bgCard
+	ringCard.BorderSizePixel = 0
+	ringCard.Parent = left
+	Instance.new("UICorner", ringCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", ringCard).Color = THEME.borderDim
+
+	local radar = Instance.new("Frame")
+	radar.Size = UDim2.new(0, 48, 0, 48)
+	radar.Position = UDim2.new(0, 8, 0.5, -24)
+	radar.BackgroundColor3 = THEME.bgCardAlt
+	radar.BorderSizePixel = 0
+	radar.Parent = ringCard
+	Instance.new("UICorner", radar).CornerRadius = UDim.new(1, 0)
+	local rStroke = Instance.new("UIStroke", radar)
+	rStroke.Color = THEME.cyan
+	rStroke.Thickness = 1.4
+
+	UI.RadarPulse = Instance.new("Frame")
+	UI.RadarPulse.Size = UDim2.new(0.62, 0, 0.62, 0)
+	UI.RadarPulse.AnchorPoint = Vector2.new(0.5, 0.5)
+	UI.RadarPulse.Position = UDim2.new(0.5, 0, 0.5, 0)
+	UI.RadarPulse.BackgroundColor3 = THEME.cyan
+	UI.RadarPulse.BackgroundTransparency = 0.85
+	UI.RadarPulse.BorderSizePixel = 0
+	UI.RadarPulse.Parent = radar
+	Instance.new("UICorner", UI.RadarPulse).CornerRadius = UDim.new(1, 0)
+	Instance.new("UIStroke", UI.RadarPulse).Color = THEME.cyanSoft
+
+	local rHdr = Instance.new("TextLabel")
+	rHdr.Size = UDim2.new(1, -64, 0, 13)
+	rHdr.Position = UDim2.new(0, 62, 0, 6)
+	rHdr.BackgroundTransparency = 1
+	rHdr.Text = "DETECTION RANGE:"
+	rHdr.TextColor3 = THEME.textSub
+	rHdr.TextSize = 8
+	rHdr.TextXAlignment = Enum.TextXAlignment.Left
+	rHdr.Font = Enum.Font.GothamBold
+	rHdr.Parent = ringCard
+
+	UI.DistanceLabel = Instance.new("TextLabel")
+	UI.DistanceLabel.Size = UDim2.new(1, -64, 0, 18)
+	UI.DistanceLabel.Position = UDim2.new(0, 62, 0, 18)
+	UI.DistanceLabel.BackgroundTransparency = 1
+	UI.DistanceLabel.Text = tostring(MIN_TRIGGER_DIST) .. " STUDS"
+	UI.DistanceLabel.TextColor3 = THEME.textMain
+	UI.DistanceLabel.TextSize = 13
+	UI.DistanceLabel.TextXAlignment = Enum.TextXAlignment.Left
+	UI.DistanceLabel.Font = Enum.Font.GothamBlack
+	UI.DistanceLabel.Parent = ringCard
+
+	UI.RangeVisButton = Instance.new("TextButton")
+	UI.RangeVisButton.Size = UDim2.new(1, -68, 0, 22)
+	UI.RangeVisButton.Position = UDim2.new(0, 62, 0, 40)
+	UI.RangeVisButton.BackgroundColor3 = Color3.fromRGB(18, 56, 86)
+	UI.RangeVisButton.BorderSizePixel = 0
+	UI.RangeVisButton.Text = "RING (3D): ON"
+	UI.RangeVisButton.TextColor3 = THEME.cyan
+	UI.RangeVisButton.TextSize = 9
+	UI.RangeVisButton.Font = Enum.Font.GothamBold
+	UI.RangeVisButton.Parent = ringCard
+	Instance.new("UICorner", UI.RangeVisButton).CornerRadius = UDim.new(0, 5)
+	UI.RingBtnStroke = Instance.new("UIStroke", UI.RangeVisButton)
+	UI.RingBtnStroke.Color = THEME.cyan
+
+	local fovCard = Instance.new("Frame")
+	fovCard.Size = UDim2.new(1, 0, 0, 60)
+	fovCard.Position = UDim2.new(0, 0, 0, 177)
+	fovCard.BackgroundColor3 = THEME.bgCard
+	fovCard.BorderSizePixel = 0
+	fovCard.Parent = left
+	Instance.new("UICorner", fovCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", fovCard).Color = THEME.borderDim
+
+	local fovT = Instance.new("TextLabel")
+	fovT.Size = UDim2.new(0.65, 0, 0, 15)
+	fovT.Position = UDim2.new(0, 8, 0, 5)
+	fovT.BackgroundTransparency = 1
+	fovT.Text = "FOV:"
+	fovT.TextColor3 = THEME.textSub
+	fovT.TextSize = 9
+	fovT.TextXAlignment = Enum.TextXAlignment.Left
+	fovT.Font = Enum.Font.GothamBold
+	fovT.Parent = fovCard
+
+	UI.FovValueLabel = Instance.new("TextLabel")
+	UI.FovValueLabel.Size = UDim2.new(0.3, -8, 0, 15)
+	UI.FovValueLabel.Position = UDim2.new(0.68, 0, 0, 5)
+	UI.FovValueLabel.BackgroundTransparency = 1
+	UI.FovValueLabel.Text = "70°"
+	UI.FovValueLabel.TextColor3 = THEME.cyan
+	UI.FovValueLabel.TextSize = 11
+	UI.FovValueLabel.TextXAlignment = Enum.TextXAlignment.Right
+	UI.FovValueLabel.Font = Enum.Font.RobotoMono
+	UI.FovValueLabel.Parent = fovCard
+
+	UI.SliderTrack = Instance.new("Frame")
+	UI.SliderTrack.Size = UDim2.new(1, -16, 0, 8)
+	UI.SliderTrack.Position = UDim2.new(0, 8, 0, 27)
+	UI.SliderTrack.BackgroundColor3 = Color3.fromRGB(10, 16, 26)
+	UI.SliderTrack.BorderSizePixel = 0
+	UI.SliderTrack.Parent = fovCard
+	Instance.new("UICorner", UI.SliderTrack).CornerRadius = UDim.new(1, 0)
+
+	UI.SliderFill = Instance.new("Frame")
+	UI.SliderFill.Size = UDim2.new(0, 0, 1, 0)
+	UI.SliderFill.BackgroundColor3 = THEME.cyan
+	UI.SliderFill.BorderSizePixel = 0
+	UI.SliderFill.Parent = UI.SliderTrack
+	Instance.new("UICorner", UI.SliderFill).CornerRadius = UDim.new(1, 0)
+
+	UI.SliderKnob = Instance.new("Frame")
+	UI.SliderKnob.Size = UDim2.new(0, 15, 0, 15)
+	UI.SliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+	UI.SliderKnob.Position = UDim2.new(0, 0, 0.5, 0)
+	UI.SliderKnob.BackgroundColor3 = THEME.textMain
+	UI.SliderKnob.BorderSizePixel = 0
+	UI.SliderKnob.Parent = UI.SliderTrack
+	Instance.new("UICorner", UI.SliderKnob).CornerRadius = UDim.new(1, 0)
+	Instance.new("UIStroke", UI.SliderKnob).Color = THEME.cyan
+
+	local fMin = Instance.new("TextLabel")
+	fMin.Size = UDim2.new(0.5, 0, 0, 13)
+	fMin.Position = UDim2.new(0, 8, 0, 40)
+	fMin.BackgroundTransparency = 1
+	fMin.Text = "50°"
+	fMin.TextColor3 = THEME.textSub
+	fMin.TextSize = 8
+	fMin.TextXAlignment = Enum.TextXAlignment.Left
+	fMin.Font = Enum.Font.RobotoMono
+	fMin.Parent = fovCard
+
+	local fMax = Instance.new("TextLabel")
+	fMax.Size = UDim2.new(0.5, -8, 0, 13)
+	fMax.Position = UDim2.new(0.5, 0, 0, 40)
+	fMax.BackgroundTransparency = 1
+	fMax.Text = "120°"
+	fMax.TextColor3 = THEME.textSub
+	fMax.TextSize = 8
+	fMax.TextXAlignment = Enum.TextXAlignment.Right
+	fMax.Font = Enum.Font.RobotoMono
+	fMax.Parent = fovCard
+
+	local infoBar = Instance.new("Frame")
+	infoBar.Size = UDim2.new(1, 0, 0, 40)
+	infoBar.Position = UDim2.new(0, 0, 0, 242)
+	infoBar.BackgroundColor3 = THEME.bgCardAlt
+	infoBar.BorderSizePixel = 0
+	infoBar.Parent = left
+	Instance.new("UICorner", infoBar).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", infoBar).Color = THEME.borderDim
+
+	UI.InfoLabel = Instance.new("TextLabel")
+	UI.InfoLabel.Size = UDim2.new(1, -12, 1, 0)
+	UI.InfoLabel.Position = UDim2.new(0, 6, 0, 0)
+	UI.InfoLabel.BackgroundTransparency = 1
+	UI.InfoLabel.Text = "Waiting for target ball..."
+	UI.InfoLabel.TextColor3 = THEME.cyanSoft
+	UI.InfoLabel.TextSize = 9
+	UI.InfoLabel.TextWrapped = true
+	UI.InfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+	UI.InfoLabel.Font = Enum.Font.RobotoMono
+	UI.InfoLabel.Parent = infoBar
+end
+
+local function buildMainRight(mainPage)
+	local right = Instance.new("Frame")
+	right.Size = UDim2.new(0.51, -3, 1, 0)
+	right.Position = UDim2.new(0.49, 3, 0, 0)
+	right.BackgroundTransparency = 1
+	right.Parent = mainPage
+
+	local mCard = Instance.new("Frame")
+	mCard.Size = UDim2.new(1, 0, 0, 162)
+	mCard.BackgroundColor3 = THEME.bgCard
+	mCard.BorderSizePixel = 0
+	mCard.Parent = right
+	Instance.new("UICorner", mCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", mCard).Color = THEME.borderDim
+
+	local mHdr = Instance.new("TextLabel")
+	mHdr.Size = UDim2.new(1, -12, 0, 17)
+	mHdr.Position = UDim2.new(0, 8, 0, 3)
+	mHdr.BackgroundTransparency = 1
+	mHdr.Text = "LIVE TELEMETRY"
+	mHdr.TextColor3 = THEME.textMain
+	mHdr.TextSize = 10
+	mHdr.TextXAlignment = Enum.TextXAlignment.Left
+	mHdr.Font = Enum.Font.GothamBlack
+	mHdr.Parent = mCard
+
+	local function makeRow(yPos, titleText, initVal)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(0.58, 0, 0, 10)
+		l.Position = UDim2.new(0, 8, 0, yPos)
+		l.BackgroundTransparency = 1
+		l.Text = titleText
+		l.TextColor3 = THEME.textSub
+		l.TextSize = 8
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Font = Enum.Font.GothamBold
+		l.Parent = mCard
+
+		local v = Instance.new("TextLabel")
+		v.Size = UDim2.new(0.58, 0, 0, 13)
+		v.Position = UDim2.new(0, 8, 0, yPos + 9)
+		v.BackgroundTransparency = 1
+		v.Text = initVal
+		v.TextColor3 = THEME.textMain
+		v.TextSize = 11
+		v.TextXAlignment = Enum.TextXAlignment.Left
+		v.Font = Enum.Font.GothamBlack
+		v.Parent = mCard
+		return v
+	end
+
+	UI.PingVal = makeRow(22, "PING:", "50ms")
+	UI.SpeedVal = makeRow(46, "BALL SPEED:", "0 studs/s")
+	UI.EtaVal = makeRow(70, "ETA:", "—")
+	UI.ThreshVal = makeRow(94, "RANGE:", string.format("%d - %d Studs", MIN_TRIGGER_DIST, BOOST_MAX_TRIGGER_DIST))
+
+	UI.PingBadge = Instance.new("TextLabel")
+	UI.PingBadge.Size = UDim2.new(0, 78, 0, 15)
+	UI.PingBadge.Position = UDim2.new(1, -86, 0, 26)
+	UI.PingBadge.BackgroundColor3 = Color3.fromRGB(16, 52, 42)
+	UI.PingBadge.BorderSizePixel = 0
+	UI.PingBadge.Text = "LOW LATENCY"
+	UI.PingBadge.TextColor3 = THEME.greenGlow
+	UI.PingBadge.TextSize = 7
+	UI.PingBadge.Font = Enum.Font.GothamBold
+	UI.PingBadge.Parent = mCard
+	Instance.new("UICorner", UI.PingBadge).CornerRadius = UDim.new(0, 4)
+	UI.PingBadgeStroke = Instance.new("UIStroke", UI.PingBadge)
+	UI.PingBadgeStroke.Color = THEME.green
+
+	UI.RegimeBadge = Instance.new("TextLabel")
+	UI.RegimeBadge.Size = UDim2.new(0, 92, 0, 15)
+	UI.RegimeBadge.Position = UDim2.new(1, -100, 0, 50)
+	UI.RegimeBadge.BackgroundColor3 = Color3.fromRGB(48, 34, 18)
+	UI.RegimeBadge.BorderSizePixel = 0
+	UI.RegimeBadge.Text = "STANDARD"
+	UI.RegimeBadge.TextColor3 = THEME.amber
+	UI.RegimeBadge.TextSize = 7
+	UI.RegimeBadge.Font = Enum.Font.GothamBold
+	UI.RegimeBadge.Parent = mCard
+	Instance.new("UICorner", UI.RegimeBadge).CornerRadius = UDim.new(0, 4)
+	UI.RegimeBadgeStroke = Instance.new("UIStroke", UI.RegimeBadge)
+	UI.RegimeBadgeStroke.Color = THEME.amber
+
+	local waveBox = Instance.new("Frame")
+	waveBox.Name = "WaveformScope"
+	waveBox.Size = UDim2.new(1, -16, 0, 36)
+	waveBox.Position = UDim2.new(0, 8, 0, 120)
+	waveBox.BackgroundColor3 = Color3.fromRGB(8, 13, 22)
+	waveBox.BorderSizePixel = 0
+	waveBox.ClipsDescendants = true
+	waveBox.Parent = mCard
+	Instance.new("UICorner", waveBox).CornerRadius = UDim.new(0, 6)
+	Instance.new("UIStroke", waveBox).Color = Color3.fromRGB(36, 92, 128)
+
+	for s = 1, 36 do
+		local bar = Instance.new("Frame")
+		bar.AnchorPoint = Vector2.new(0, 0.5)
+		bar.Size = UDim2.new(1 / 36, -1, 0, 4)
+		bar.Position = UDim2.new((s - 1) / 36, 0, 0.5, 0)
+		bar.BackgroundColor3 = THEME.cyan
+		bar.BorderSizePixel = 0
+		bar.Parent = waveBox
+		Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+		UI.waveBars[s] = bar
+	end
+
+	local tCard = Instance.new("Frame")
+	tCard.Size = UDim2.new(1, 0, 0, 115)
+	tCard.Position = UDim2.new(0, 0, 0, 167)
+	tCard.BackgroundColor3 = THEME.bgCard
+	tCard.BorderSizePixel = 0
+	tCard.Parent = right
+	Instance.new("UICorner", tCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", tCard).Color = THEME.borderDim
+
+	local function makeToggle(yPos, txt)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(0.64, 0, 0, 22)
+		l.Position = UDim2.new(0, 8, 0, yPos)
+		l.BackgroundTransparency = 1
+		l.Text = txt
+		l.TextColor3 = THEME.textMain
+		l.TextSize = 9
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Font = Enum.Font.GothamBold
+		l.Parent = tCard
+
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0, 66, 0, 18)
+		b.Position = UDim2.new(1, -74, 0, yPos + 2)
+		b.BackgroundColor3 = THEME.bgCardAlt
+		b.BorderSizePixel = 0
+		b.Text = "OFF"
+		b.TextColor3 = THEME.textSub
+		b.TextSize = 9
+		b.Font = Enum.Font.GothamBlack
+		b.Parent = tCard
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+		local st = Instance.new("UIStroke", b)
+		st.Color = THEME.borderDim
+		return b, st
+	end
+
+	UI.FreeCamBtn, UI.FreeCamStroke = makeToggle(3, "FREE CAM (TOUCH):")
+	UI.AutoCamBtn, UI.AutoCamStroke = makeToggle(26, "AUTO CAMERA (SNAP):")
+	UI.HumanBtn, UI.HumanStroke = makeToggle(49, "HUMAN MOVEMENT:")
+	UI.EspBtn, UI.EspStroke = makeToggle(72, "ESP / ABILITY:")
+
+	local foot = Instance.new("TextLabel")
+	foot.Size = UDim2.new(1, -16, 0, 16)
+	foot.Position = UDim2.new(0, 8, 0, 95)
+	foot.BackgroundTransparency = 1
+	foot.Text = "TAP INPUT · UP/BACK SNAP · KEEP DIST"
+	foot.TextColor3 = THEME.cyanSoft
+	foot.TextSize = 8
+	foot.TextXAlignment = Enum.TextXAlignment.Left
+	foot.Font = Enum.Font.RobotoMono
+	foot.Parent = tCard
+end
+
+local function buildSubPages(body)
+	local vis = Instance.new("Frame")
+	vis.Name = "VISUALS"
+	vis.Size = UDim2.new(1, -98, 1, 0)
+	vis.Position = UDim2.new(0, 98, 0, 0)
+	vis.BackgroundTransparency = 1
+	vis.Visible = false
+	vis.Parent = body
+	UI.pages["VISUALS"] = vis
+
+	local vCard = Instance.new("Frame")
+	vCard.Size = UDim2.new(1, 0, 0, 278)
+	vCard.BackgroundColor3 = THEME.bgCard
+	vCard.BorderSizePixel = 0
+	vCard.Parent = vis
+	Instance.new("UICorner", vCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", vCard).Color = THEME.borderDim
+
+	local function makeSubBtn(yPos, txt)
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, -16, 0, 36)
+		btn.Position = UDim2.new(0, 8, 0, yPos)
+		btn.BackgroundColor3 = THEME.bgCardAlt
+		btn.BorderSizePixel = 0
+		btn.Text = txt
+		btn.TextColor3 = THEME.textSub
+		btn.TextSize = 10
+		btn.Font = Enum.Font.GothamBold
+		btn.Parent = vCard
+		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+		local st = Instance.new("UIStroke", btn)
+		st.Color = THEME.borderDim
+		return btn, st
+	end
+
+	UI.EspSubBtn, UI.EspSubStroke = makeSubBtn(10, "PLAYER ABILITY & FRIEND ESP : ON")
+	UI.RingSubBtn, UI.RingSubStroke = makeSubBtn(52, "3D DETECTION RING : ON")
+	UI.FreeCamSubBtn, UI.FreeCamSubStroke = makeSubBtn(94, "FREE CAMERA (TOUCH DRAG + UP/DN) : OFF")
+	UI.AutoCamSubBtn, UI.AutoCamSubStroke = makeSubBtn(136, "AUTO CAMERA (UP / BACK SNAP) : ON")
+	UI.HumanSubBtn, UI.HumanSubStroke = makeSubBtn(178, "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF")
+	UI.TapBtnSubBtn, UI.TapBtnSubStroke = makeSubBtn(220, "FLOATING TAP PARRY BUTTON : ON")
+
+	local sys = Instance.new("Frame")
+	sys.Name = "SYSTEM"
+	sys.Size = UDim2.new(1, -98, 1, 0)
+	sys.Position = UDim2.new(0, 98, 0, 0)
+	sys.BackgroundTransparency = 1
+	sys.Visible = false
+	sys.Parent = body
+	UI.pages["SYSTEM"] = sys
+
+	local sCard = Instance.new("Frame")
+	sCard.Size = UDim2.new(1, 0, 0, 210)
+	sCard.BackgroundColor3 = THEME.bgCard
+	sCard.BorderSizePixel = 0
+	sCard.Parent = sys
+	Instance.new("UICorner", sCard).CornerRadius = UDim.new(0, 8)
+	Instance.new("UIStroke", sCard).Color = THEME.borderDim
+
+	local sBody = Instance.new("TextLabel")
+	sBody.Size = UDim2.new(1, -16, 0, 140)
+	sBody.Position = UDim2.new(0, 8, 0, 10)
+	sBody.BackgroundTransparency = 1
+	sBody.Text = string.format(
+		"• Tap Parry: Sends screen tap & F-key on auto-parry trigger\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Free Cam: Drag screen to look, joystick + UP/DN pad to move\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
+		HUMAN_KEEP_DISTANCE,
+		SAVE_FILE_NAME
+	)
+	sBody.TextColor3 = THEME.textSub
+	sBody.TextSize = 10
+	sBody.TextWrapped = true
+	sBody.TextXAlignment = Enum.TextXAlignment.Left
+	sBody.TextYAlignment = Enum.TextYAlignment.Top
+	sBody.Font = Enum.Font.RobotoMono
+	sBody.Parent = sCard
+
+	UI.ResetBtn = Instance.new("TextButton")
+	UI.ResetBtn.Size = UDim2.new(1, -16, 0, 34)
+	UI.ResetBtn.Position = UDim2.new(0, 8, 0, 162)
+	UI.ResetBtn.BackgroundColor3 = THEME.bgCardAlt
+	UI.ResetBtn.BorderSizePixel = 0
+	UI.ResetBtn.Text = "RESET TO DEFAULT"
+	UI.ResetBtn.TextColor3 = THEME.amber
+	UI.ResetBtn.TextSize = 10
+	UI.ResetBtn.Font = Enum.Font.GothamBold
+	UI.ResetBtn.Parent = sCard
+	Instance.new("UICorner", UI.ResetBtn).CornerRadius = UDim.new(0, 6)
+	Instance.new("UIStroke", UI.ResetBtn).Color = THEME.amber
+end
+
+local function bindUiEvents(mf)
+	local function syncAllUi()
+		UI.StatusLabel.Text = S.enabled and "STATUS: ACTIVE (ON)" or "STATUS: STANDBY (OFF)"
+		UI.StatusLabel.TextColor3 = S.enabled and THEME.greenGlow or Color3.fromRGB(255, 110, 122)
+		UI.TogglePill.BackgroundColor3 = S.enabled and THEME.green or THEME.red
+		UI.ToggleKnob.Position = S.enabled and UDim2.new(1, -23, 0.5, -10) or UDim2.new(0, 3, 0.5, -10)
+		UI.AutoCardStroke.Color = S.enabled and THEME.green or THEME.red
+
+		UI.RangeVisButton.Text = S.rangeVisualEnabled and "RING (3D): ON" or "RING (3D): OFF"
+		UI.RangeVisButton.TextColor3 = S.rangeVisualEnabled and THEME.cyan or THEME.textSub
+		UI.RingSubBtn.Text = S.rangeVisualEnabled and "3D DETECTION RING : ON" or "3D DETECTION RING : OFF"
+		UI.RingSubBtn.TextColor3 = S.rangeVisualEnabled and THEME.cyan or THEME.textSub
+
+		UI.FreeCamBtn.Text = S.freeCamEnabled and "ON" or "OFF"
+		UI.FreeCamBtn.TextColor3 = S.freeCamEnabled and THEME.amber or THEME.textSub
+		UI.FreeCamStroke.Color = S.freeCamEnabled and THEME.amber or THEME.borderDim
+		UI.FreeCamSubBtn.Text = S.freeCamEnabled and "FREE CAMERA (TOUCH DRAG + UP/DN) : ON" or "FREE CAMERA (TOUCH DRAG + UP/DN) : OFF"
+		UI.FreeCamSubBtn.TextColor3 = S.freeCamEnabled and THEME.amber or THEME.textSub
+
+		UI.AutoCamBtn.Text = S.autoCameraEnabled and "ON" or "OFF"
+		UI.AutoCamBtn.TextColor3 = S.autoCameraEnabled and THEME.cyan or THEME.textSub
+		UI.AutoCamStroke.Color = S.autoCameraEnabled and THEME.cyan or THEME.borderDim
+		UI.AutoCamSubBtn.Text = S.autoCameraEnabled and "AUTO CAMERA (UP / BACK SNAP) : ON" or "AUTO CAMERA (UP / BACK SNAP) : OFF"
+		UI.AutoCamSubBtn.TextColor3 = S.autoCameraEnabled and THEME.cyan or THEME.textSub
+
+		UI.HumanBtn.Text = S.humanMoveEnabled and "ON" or "OFF"
+		UI.HumanBtn.TextColor3 = S.humanMoveEnabled and THEME.greenGlow or THEME.textSub
+		UI.HumanStroke.Color = S.humanMoveEnabled and THEME.green or THEME.borderDim
+		UI.HumanSubBtn.Text = S.humanMoveEnabled and "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : ON" or "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF"
+		UI.HumanSubBtn.TextColor3 = S.humanMoveEnabled and THEME.greenGlow or THEME.textSub
+
+		UI.EspBtn.Text = S.espEnabled and "ON" or "OFF"
+		UI.EspBtn.TextColor3 = S.espEnabled and THEME.greenGlow or THEME.textSub
+		UI.EspStroke.Color = S.espEnabled and THEME.green or THEME.borderDim
+		UI.EspSubBtn.Text = S.espEnabled and "PLAYER ABILITY & FRIEND ESP : ON" or "PLAYER ABILITY & FRIEND ESP : OFF"
+		UI.EspSubBtn.TextColor3 = S.espEnabled and THEME.greenGlow or THEME.textSub
+
+		if UI.MobileTapBtn then
+			UI.MobileTapBtn.Visible = S.tapParryEnabled
+		end
+		UI.TapBtnSubBtn.Text = S.tapParryEnabled and "FLOATING TAP PARRY BUTTON : ON" or "FLOATING TAP PARRY BUTTON : OFF"
+		UI.TapBtnSubBtn.TextColor3 = S.tapParryEnabled and THEME.cyan or THEME.textSub
+
+		local ratio = (S.currentFov - MIN_FOV) / (MAX_FOV - MIN_FOV)
+		UI.SliderFill.Size = UDim2.new(ratio, 0, 1, 0)
+		UI.SliderKnob.Position = UDim2.new(ratio, 0, 0.5, 0)
+		UI.FovValueLabel.Text = tostring(math.floor(S.currentFov + 0.5)) .. "°"
+		if workspace.CurrentCamera then workspace.CurrentCamera.FieldOfView = S.currentFov end
+		refreshAllTags()
+	end
+
+	local function toggleFreeCam()
+		S.freeCamEnabled = not S.freeCamEnabled
+		if S.freeCamEnabled then enterFreeCam(false) else exitFreeCam() end
+		syncAllUi(); saveSettings()
+	end
+	local function toggleAutoCam()
+		S.autoCameraEnabled = not S.autoCameraEnabled
+		syncAllUi(); saveSettings()
+	end
+	local function toggleHuman()
+		S.humanMoveEnabled = not S.humanMoveEnabled
+		if not S.humanMoveEnabled then stopHumanMovement() end
+		syncAllUi(); saveSettings()
+	end
+	local function toggleEsp()
+		S.espEnabled = not S.espEnabled
+		syncAllUi(); saveSettings()
+	end
+	local function toggleRange()
+		S.rangeVisualEnabled = not S.rangeVisualEnabled
+		syncAllUi(); saveSettings()
+	end
+	local function toggleTapBtn()
+		S.tapParryEnabled = not S.tapParryEnabled
+		syncAllUi(); saveSettings()
+	end
+
+	UI.TogglePill.MouseButton1Click:Connect(function() S.enabled = not S.enabled; syncAllUi(); saveSettings() end)
+	UI.RangeVisButton.MouseButton1Click:Connect(toggleRange)
+	UI.RingSubBtn.MouseButton1Click:Connect(toggleRange)
+	UI.FreeCamBtn.MouseButton1Click:Connect(toggleFreeCam)
+	UI.FreeCamSubBtn.MouseButton1Click:Connect(toggleFreeCam)
+	UI.AutoCamBtn.MouseButton1Click:Connect(toggleAutoCam)
+	UI.AutoCamSubBtn.MouseButton1Click:Connect(toggleAutoCam)
+	UI.HumanBtn.MouseButton1Click:Connect(toggleHuman)
+	UI.HumanSubBtn.MouseButton1Click:Connect(toggleHuman)
+	UI.EspBtn.MouseButton1Click:Connect(toggleEsp)
+	UI.EspSubBtn.MouseButton1Click:Connect(toggleEsp)
+	UI.TapBtnSubBtn.MouseButton1Click:Connect(toggleTapBtn)
+
+	UI.ResetBtn.MouseButton1Click:Connect(function()
+		S.enabled = true; S.rangeVisualEnabled = true; S.espEnabled = true
+		S.humanMoveEnabled = false; S.autoCameraEnabled = true; S.tapParryEnabled = IS_MOBILE
+		if S.freeCamEnabled then S.freeCamEnabled = false; exitFreeCam() end
+		S.currentFov = defaultCamFov
+		syncAllUi(); saveSettings()
+	end)
+
+	local sliding = false
+	local function setFovByX(absX)
+		local p, sz = UI.SliderTrack.AbsolutePosition.X, UI.SliderTrack.AbsoluteSize.X
+		if sz <= 0 then return end
+		S.currentFov = math.clamp(MIN_FOV + math.clamp((absX - p) / sz, 0, 1) * (MAX_FOV - MIN_FOV), MIN_FOV, MAX_FOV)
+		syncAllUi()
+	end
+	UI.SliderTrack.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			sliding = true; setFovByX(inp.Position.X)
+		end
+	end)
+
+	local dragging, dStart, sPos = false, nil, nil
+	UI.TopBar.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			dragging = true; dStart = inp.Position; sPos = mf.Position
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(inp)
+		if sliding and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			setFovByX(inp.Position.X)
+		elseif dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			local delta = inp.Position - dStart
+			mf.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + delta.X, sPos.Y.Scale, sPos.Y.Offset + delta.Y)
+		elseif S.freeCamEnabled and not dragging and not sliding then
+			if inp.UserInputType == Enum.UserInputType.MouseMovement and isFreeCamLooking() then
+				S.freeCamYaw -= inp.Delta.X * FREE_CAM_LOOK_SENS
+				S.freeCamPitch = math.clamp(S.freeCamPitch - inp.Delta.Y * FREE_CAM_LOOK_SENS, math.rad(-89), math.rad(89))
+			elseif inp.UserInputType == Enum.UserInputType.Touch then
+				S.freeCamYaw -= inp.Delta.X * FREE_CAM_TOUCH_SENS
+				S.freeCamPitch = math.clamp(S.freeCamPitch - inp.Delta.Y * FREE_CAM_TOUCH_SENS, math.rad(-89), math.rad(89))
+			end
+		end
+	end)
+
+	UserInputService.InputEnded:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			if sliding then sliding = false; saveSettings() end
+			if dragging then dragging = false; saveSettings() end
+		end
+	end)
+
+	local minimized = false
+	UI.MinBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		UI.BodyHolder.Visible = not minimized
+		mf.Size = minimized and UDim2.new(0, 540, 0, 60) or UDim2.new(0, 540, 0, 350)
+		UI.MinBtn.Text = minimized and "+" or "—"
+	end)
+
+	UI.CloseBtn.MouseButton1Click:Connect(function()
+		saveSettings()
+		S.enabled = false; S.humanMoveEnabled = false; S.autoCameraEnabled = false
+		if S.freeCamEnabled then S.freeCamEnabled = false; exitFreeCam() end
+		stopHumanMovement(); S.keyPressToken += 1; releaseParryInput()
+		RangeRingFolder:Destroy(); UI.ScreenGui:Destroy()
+	end)
+
+	if S.freeCamEnabled then enterFreeCam(false) end
+	syncAllUi()
+	saveSettings()
+end
+
+do
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "NKHubGui"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.Parent = UiParent
+	UI.ScreenGui = sg
+
+	buildMobileFloatingControls(sg)
+
+	local mf = Instance.new("Frame")
+	mf.Name = "MainFrame"
+	mf.Size = UDim2.new(0, 540, 0, 350)
+	mf.Position = UDim2.new(S.posXScale, S.posXOffset, S.posYScale, S.posYOffset)
+	mf.BackgroundColor3 = THEME.bgDark
+	mf.BorderSizePixel = 0
+	mf.Active = true
+	mf.Parent = sg
+	UI.MainFrame = mf
+	Instance.new("UICorner", mf).CornerRadius = UDim.new(0, 10)
+	local ms = Instance.new("UIStroke", mf)
+	ms.Color = THEME.borderCyan
+	ms.Thickness = 1.8
+
+	buildTopAndNav(mf)
+
+	local mainPage = Instance.new("Frame")
+	mainPage.Name = "MAIN"
+	mainPage.Size = UDim2.new(1, -98, 1, 0)
+	mainPage.Position = UDim2.new(0, 98, 0, 0)
+	mainPage.BackgroundTransparency = 1
+	mainPage.Parent = UI.BodyHolder
+	UI.pages["MAIN"] = mainPage
+
+	buildMainLeft(mainPage)
+	buildMainRight(mainPage)
+	buildSubPages(UI.BodyHolder)
+	switchTab("MAIN")
+	bindUiEvents(mf)
+end
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp or S.freeCamEnabled or S.isFreeCamInputBlocked then return end
+	if input.KeyCode == Enum.KeyCode.W or input.KeyCode == Enum.KeyCode.A or input.KeyCode == Enum.KeyCode.S or input.KeyCode == Enum.KeyCode.D or input.KeyCode == Enum.KeyCode.Space then
+		S.lastManualInputClock = os.clock()
+		S.humanMoveTarget = nil
+		S.humanHomePos = nil
+	end
+end)
+
+-- =========================================================
+-- メインループ
+-- =========================================================
+RunService.RenderStepped:Connect(function(dt)
+	local now = os.clock()
+	local cam = workspace.CurrentCamera
+	if cam and math.abs(cam.FieldOfView - S.currentFov) > 0.2 then
+		cam.FieldOfView = S.currentFov
+	end
+	if S.freeCamEnabled then updateFreeCam(dt, now) else updateAutoCamSnap(now) end
+
+	local rootPart = getRootPart()
+	local pingSec = getPingSeconds(now)
+
+	if not S.enabled or not rootPart or not BallsFolder then
+		updateRangeVisual(rootPart, MIN_TRIGGER_DIST, 0)
+		updateHumanMovement(now, rootPart, false)
+		return
+	end
+
+	local myPos = rootPart.Position
+	local anyTargeted = false
+	local fSpd, fEta, fRad, fStress, fClose = 0, 9.99, MIN_TRIGGER_DIST, 0, false
+
+	for _, ball in ipairs(BallsFolder:GetChildren()) do
+		if ball:IsA("BasePart") then
+			local st = S.ballStates[ball]
+			if not st then
+				st = { lastPos = ball.Position, lastClock = now, smoothedSpeed = 0, firedThisCycle = false, isCurrentlyTargeted = false }
+				S.ballStates[ball] = st
+			end
+			local el = math.max(now - st.lastClock, 1e-4)
+			local dispSpd = (ball.Position - st.lastPos).Magnitude / el
+			local vel = getBallVelocity(ball)
+			local rawSpd = math.max(vel.Magnitude, dispSpd)
+			if rawSpd > 2500 then rawSpd = st.smoothedSpeed > 0 and st.smoothedSpeed or dispSpd end
+			local a = math.clamp(dt * 24, 0.25, 0.85)
+			st.smoothedSpeed = st.smoothedSpeed == 0 and rawSpd or (st.smoothedSpeed + (rawSpd - st.smoothedSpeed) * a)
+			st.lastPos = ball.Position
+			st.lastClock = now
+
+			local targeted = isTargetingMe(ball)
+			if not targeted or (targeted and not st.isCurrentlyTargeted) then st.firedThisCycle = false end
+			st.isCurrentlyTargeted = targeted
+
+			if targeted then
+				anyTargeted = true
+				local toP = myPos - ball.Position
+				local dist = toP.Magnitude
+				local spd = math.max(st.smoothedSpeed, vel.Magnitude)
+				local fPos = getBallFromPos(ball)
+				local isCloseFrom = (fPos ~= nil and (fPos - myPos).Magnitude <= CLOSE_FROM_DIST)
+				local isCloseBall = (dist <= CLOSE_BALL_DIST)
+				local isClose = isCloseFrom or isCloseBall
+
+				local hsRatio = math.clamp((spd - HIGH_SPEED_START) / HIGH_SPEED_SPAN, 0, 1)
+				local lead = TARGET_LEAD_TIME + hsRatio * MAX_HIGH_SPEED_LEAD + (isCloseFrom and CLOSE_EXTRA_LEAD or 0) + math.clamp(pingSec * 0.85, 0.015, 0.24)
+				if isCloseBall then lead = math.max(lead, 0.26 + math.clamp(pingSec * 0.85, 0.015, 0.24) * 0.7) end
+
+				local maxD = (hsRatio > 0.15 or pingSec > 0.11 or isClose) and BOOST_MAX_TRIGGER_DIST or BASE_MAX_TRIGGER_DIST
+				local trigD = spd >= MIN_SPEED_FOR_TIME and math.clamp(spd * lead, MIN_TRIGGER_DIST, maxD) or MIN_TRIGGER_DIST
+				if isClose then trigD = math.max(trigD, math.min(dist + 18, maxD)) end
+
+				local cSpd = dist > 1e-3 and vel:Dot(toP.Unit) or 0
+				local eta = cSpd > MIN_SPEED_FOR_TIME and (dist / cSpd) or (dist / math.max(spd, MIN_SPEED_FOR_TIME))
+
+				if spd > fSpd then fSpd = spd end
+				if eta < fEta then fEta = eta end
+				if trigD > fRad then fRad = trigD end
+				if hsRatio > fStress then fStress = hsRatio end
+				if isClose then fClose = true end
+
+				if not st.firedThisCycle and (dist <= trigD or (eta <= lead and dist <= maxD)) then
+					if fireSingleParry(isClose and 0.032 or 0.045, resolveUpwardJudgmentPos(ball)) then
+						st.firedThisCycle = true
+					end
+				end
+			end
+		end
+	end
+
+	for b in pairs(S.ballStates) do
+		if b.Parent ~= BallsFolder then S.ballStates[b] = nil end
+	end
+
+	updateRangeVisual(rootPart, fRad, fStress)
+	updateHumanMovement(now, rootPart, anyTargeted)
+
+	if (now - S.lastUiUpdateClock) >= 0.1 then
+		S.lastUiUpdateClock = now
+		UI.SuccessValue.Text = tostring(S.parrySuccessCount)
+		UI.DistanceLabel.Text = tostring(math.floor(fRad + 0.5)) .. " STUDS"
+
+		local pulseScale = math.clamp(0.32 + (fRad / BOOST_MAX_TRIGGER_DIST) * 0.68, 0.32, 1.0)
+		UI.RadarPulse.Size = UDim2.new(pulseScale, 0, pulseScale, 0)
+		UI.RadarPulse.BackgroundTransparency = 0.88 - fStress * 0.32
+
+		local pingMs = math.floor(pingSec * 1000 + 0.5)
+		UI.PingVal.Text = tostring(pingMs) .. "ms"
+		if pingMs <= 75 then
+			UI.PingBadge.Text = "LOW LATENCY"; UI.PingBadge.TextColor3 = THEME.greenGlow; UI.PingBadgeStroke.Color = THEME.green
+		elseif pingMs <= 140 then
+			UI.PingBadge.Text = "MODERATE"; UI.PingBadge.TextColor3 = THEME.cyanSoft; UI.PingBadgeStroke.Color = THEME.cyan
+		else
+			UI.PingBadge.Text = "HIGH PING BOOST"; UI.PingBadge.TextColor3 = THEME.amber; UI.PingBadgeStroke.Color = THEME.amber
+		end
+
+		local spdInt = math.floor(fSpd + 0.5)
+		UI.SpeedVal.Text = tostring(spdInt) .. " studs/s"
+		if spdInt >= 1300 then
+			UI.RegimeBadge.Text = "1300+ ULTRA"; UI.RegimeBadge.TextColor3 = Color3.fromRGB(255, 110, 122); UI.RegimeBadgeStroke.Color = THEME.red
+		elseif spdInt >= HIGH_SPEED_START then
+			UI.RegimeBadge.Text = "HIGH-SPEED"; UI.RegimeBadge.TextColor3 = THEME.amber; UI.RegimeBadgeStroke.Color = THEME.amber
+		else
+			UI.RegimeBadge.Text = "STANDARD"; UI.RegimeBadge.TextColor3 = THEME.cyanSoft; UI.RegimeBadgeStroke.Color = THEME.cyan
+		end
+
+		UI.EtaVal.Text = fEta < 9.5 and string.format("%.3fs", fEta) or "—"
+		UI.ThreshVal.Text = string.format("%d - %d Studs", MIN_TRIGGER_DIST, BOOST_MAX_TRIGGER_DIST)
+
+		local sample = math.clamp(fSpd / 1400 + (now <= S.autoCamSnapUntil and 0.25 or 0) + rng:NextNumber(-0.04, 0.04), 0.08, 1.0)
+		table.remove(S.waveHistory, 1)
+		table.insert(S.waveHistory, sample)
+		for s = 1, 36 do
+			local v = S.waveHistory[s]
+			local bar = UI.waveBars[s]
+			bar.Size = UDim2.new(1 / 36, -1, 0, math.max(3, math.floor(v * 28 + 0.5)))
+			bar.BackgroundColor3 = v > 0.82 and THEME.amber or (v > 0.45 and THEME.cyan or Color3.fromRGB(42, 130, 175))
+		end
+
+		if S.freeCamEnabled then
+			UI.InfoLabel.Text = "FREE CAM | Drag Look + Pad UP/DN"
+			UI.InfoLabel.TextColor3 = THEME.amber
+		elseif anyTargeted then
+			UI.InfoLabel.Text = string.format("%s | Spd:%d | R:%d", fClose and "CLOSE-BOOST" or (spdInt >= 1300 and "1300+ LOCK" or "TRACKING"), spdInt, math.floor(fRad + 0.5))
+			UI.InfoLabel.TextColor3 = fClose and THEME.amber or THEME.greenGlow
+		else
+			local _, duelEnemyPos = getAliveDuelOpponent()
+			local aliveTag = duelEnemyPos and "1V1-DUEL" or (isMyCharacterInAlive() and "ALIVE" or "WAIT-ALIVE")
+			UI.InfoLabel.Text = string.format("%s | FOV:%d° | SNAP:%s", aliveTag, math.floor(S.currentFov + 0.5), S.autoCameraEnabled and S.autoCamMode or "OFF")
+			UI.InfoLabel.TextColor3 = THEME.cyanSoft
+		end
+	end
+end)
