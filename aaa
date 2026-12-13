@@ -69,7 +69,7 @@ local CLOSE_FROM_DIST = 38
 local CLOSE_BALL_DIST = 30
 local CLOSE_EXTRA_LEAD = 0.055
 
-local KEY_HOLD_TIME = 0.015
+local TAP_HOLD_TIME = 0.015
 local MIN_SHOT_GAP = 0.032
 local MIN_SPEED_FOR_TIME = 4
 
@@ -103,14 +103,12 @@ local FREE_CAM_BLOCK_KEYS = {
 local HUMAN_KEEP_DISTANCE = 24
 local HUMAN_SAFE_BUFFER = 32
 
--- 1v1（Aliveが自分+相手1人）接近＆Ability(Q)設定
+-- 1v1（Aliveが自分+相手1人）接近＆Abilityタップ設定
 local DUEL_APPROACH_STANDOFF_MIN = 24
 local DUEL_APPROACH_STANDOFF_MAX = 34
-local DUEL_ABILITY_KEY = Enum.KeyCode.Q
 local DUEL_ABILITY_TRIGGER_DIST = 35
 local DUEL_ABILITY_COOLDOWN = 6.5
 
-local TARGET_KEY = Enum.KeyCode.F
 local MIN_FOV = 50
 local MAX_FOV = 120
 local defaultCamFov = math.clamp((workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView) or 70, MIN_FOV, MAX_FOV)
@@ -146,9 +144,13 @@ local S = {
 	posXOffset = -270,
 	posYScale = 0.5,
 	posYOffset = -175,
+	minIconXScale = 0,
+	minIconXOffset = 18,
+	minIconYScale = 0.5,
+	minIconYOffset = -24,
 
-	isPressingKey = false,
-	keyPressToken = 0,
+	isTapping = false,
+	tapToken = 0,
 	lastFireClock = 0,
 	parrySuccessCount = 0,
 
@@ -196,6 +198,7 @@ local UI = { navButtons = {}, pages = {}, waveBars = {} }
 
 local function saveSettings()
 	local pos = UI.MainFrame and UI.MainFrame.Position or UDim2.new(S.posXScale, S.posXOffset, S.posYScale, S.posYOffset)
+	local iconPos = UI.MinimizedIconBtn and UI.MinimizedIconBtn.Position or UDim2.new(S.minIconXScale, S.minIconXOffset, S.minIconYScale, S.minIconYOffset)
 	local payload = {
 		enabled = S.enabled,
 		rangeVisualEnabled = S.rangeVisualEnabled,
@@ -210,6 +213,10 @@ local function saveSettings()
 		posXOffset = pos.X.Offset,
 		posYScale = pos.Y.Scale,
 		posYOffset = pos.Y.Offset,
+		minIconXScale = iconPos.X.Scale,
+		minIconXOffset = iconPos.X.Offset,
+		minIconYScale = iconPos.Y.Scale,
+		minIconYOffset = iconPos.Y.Offset,
 	}
 	local okEncode, jsonStr = pcall(function()
 		return HttpService:JSONEncode(payload)
@@ -260,6 +267,10 @@ do
 			if type(d.posXOffset) == "number" then S.posXOffset = d.posXOffset end
 			if type(d.posYScale) == "number" then S.posYScale = d.posYScale end
 			if type(d.posYOffset) == "number" then S.posYOffset = d.posYOffset end
+			if type(d.minIconXScale) == "number" then S.minIconXScale = d.minIconXScale end
+			if type(d.minIconXOffset) == "number" then S.minIconXOffset = d.minIconXOffset end
+			if type(d.minIconYScale) == "number" then S.minIconYScale = d.minIconYScale end
+			if type(d.minIconYOffset) == "number" then S.minIconYOffset = d.minIconYOffset end
 		end
 	end
 end
@@ -695,7 +706,8 @@ local function isTargetingMe(ball)
 end
 
 -- =========================================================
--- PlayerGui.Hotbar.Block / PlayerGui.Hotbar.Ability 指定タップ
+-- PlayerGui.Hotbar.Block / PlayerGui.Hotbar.Ability タップ専用制御
+-- （キーボード入力・マウスクリック判定を一切送らずタッチイベントのみ送信）
 -- =========================================================
 local function findHotbarButton(buttonName)
 	local playerGui = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
@@ -729,90 +741,63 @@ local function getBlockTapScreenPoint()
 	return math.floor(tx + 0.5), math.floor(ty + 0.5), nil
 end
 
-local function tapGuiButtonAtPoint(btn, tx, ty, isDown)
-	if btn and btn:IsA("GuiButton") and btn.Active then
+local function sendTouchOnlyAtPoint(btn, tx, ty, isDown, touchId)
+	if btn and btn:IsA("GuiButton") and btn.Active and isDown then
 		pcall(function()
-			if isDown then
-				btn:Activate()
-			end
+			btn:Activate()
 		end)
 	end
 	pcall(function()
-		VirtualInputManager:SendMouseButtonEvent(tx, ty, 0, isDown, game, 1)
-	end)
-	pcall(function()
 		local stateVal = isDown and Enum.UserInputState.Begin.Value or Enum.UserInputState.End.Value
-		VirtualInputManager:SendTouchEvent(99, stateVal, tx, ty)
+		VirtualInputManager:SendTouchEvent(touchId or 99, stateVal, tx, ty)
 	end)
 end
 
-local function releaseParryInput()
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(false, TARGET_KEY, false, game)
-	end)
-	if IS_MOBILE or S.tapParryEnabled then
-		local tx, ty, blockBtn = getBlockTapScreenPoint()
-		tapGuiButtonAtPoint(blockBtn, tx, ty, false)
-	end
+local function releaseParryTap()
+	local tx, ty, blockBtn = getBlockTapScreenPoint()
+	sendTouchOnlyAtPoint(blockBtn, tx, ty, false, 99)
 end
 
 local function fireSingleParry(customGap, snapLookPos)
 	local now = os.clock()
 	if (now - S.lastFireClock) < (customGap or MIN_SHOT_GAP) then return false end
-	if S.isPressingKey then
-		releaseParryInput()
-		S.isPressingKey = false
+	if S.isTapping then
+		releaseParryTap()
+		S.isTapping = false
 	end
-	S.keyPressToken += 1
-	local tok = S.keyPressToken
-	S.isPressingKey = true
+	S.tapToken += 1
+	local tok = S.tapToken
+	S.isTapping = true
 	S.lastFireClock = now
 	if snapLookPos then
 		triggerAutoCamSnap(snapLookPos)
 	end
 	task.spawn(function()
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, TARGET_KEY, false, game)
-		end)
-		if IS_MOBILE or S.tapParryEnabled then
-			local tx, ty, blockBtn = getBlockTapScreenPoint()
-			tapGuiButtonAtPoint(blockBtn, tx, ty, true)
-		end
-		task.wait(KEY_HOLD_TIME)
-		if S.keyPressToken == tok then
-			releaseParryInput()
-			S.isPressingKey = false
+		local tx, ty, blockBtn = getBlockTapScreenPoint()
+		sendTouchOnlyAtPoint(blockBtn, tx, ty, true, 99)
+		task.wait(TAP_HOLD_TIME)
+		if S.tapToken == tok then
+			sendTouchOnlyAtPoint(blockBtn, tx, ty, false, 99)
+			S.isTapping = false
 		end
 	end)
 	return true
 end
 
-local function triggerDuelAbilityTapOrKey()
+local function triggerDuelAbilityTapOnly()
 	local abBtn = findHotbarButton(HOTBAR_ABILITY_BUTTON_NAME)
-	local hasTapCenter = false
 	local ax, ay = 0, 0
 	if abBtn and abBtn.Visible then
 		local center = abBtn.AbsolutePosition + (abBtn.AbsoluteSize * 0.5)
 		ax, ay = math.floor(center.X + 0.5), math.floor(center.Y + 0.5)
-		hasTapCenter = true
+	else
+		return
 	end
 
 	task.spawn(function()
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, DUEL_ABILITY_KEY, false, game)
-		end)
-		if hasTapCenter then
-			tapGuiButtonAtPoint(abBtn, ax, ay, true)
-		elseif abBtn and abBtn:IsA("GuiButton") then
-			pcall(function() abBtn:Activate() end)
-		end
+		sendTouchOnlyAtPoint(abBtn, ax, ay, true, 98)
 		task.wait(0.03)
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(false, DUEL_ABILITY_KEY, false, game)
-		end)
-		if hasTapCenter then
-			tapGuiButtonAtPoint(abBtn, ax, ay, false)
-		end
+		sendTouchOnlyAtPoint(abBtn, ax, ay, false, 98)
 	end)
 end
 
@@ -842,7 +827,7 @@ local function tryDuelApproachAndAbility(now, rootPart, hum, enemyPos)
 
 	if (now - S.lastDuelAbilityClock) >= DUEL_ABILITY_COOLDOWN and dist <= DUEL_ABILITY_TRIGGER_DIST then
 		S.lastDuelAbilityClock = now
-		triggerDuelAbilityTapOrKey()
+		triggerDuelAbilityTapOnly()
 	end
 
 	return true
@@ -864,9 +849,6 @@ local function triggerHumanDoubleJump()
 		for step = 1, 2 do
 			if S.humanMoveEnabled and isMyCharacterInAlive() and hum.Parent then
 				hum.Jump = true
-				pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game) end)
-				task.wait(0.03)
-				pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game) end)
 			end
 			if step == 1 then task.wait(rng:NextNumber(0.18, 0.34)) end
 		end
@@ -1079,9 +1061,9 @@ task.spawn(function()
 		if not obj then return end
 		local fn = function()
 			S.parrySuccessCount += 1
-			S.keyPressToken += 1
-			releaseParryInput()
-			S.isPressingKey = false
+			S.tapToken += 1
+			releaseParryTap()
+			S.isTapping = false
 			for ball, st in pairs(S.ballStates) do
 				if st.isCurrentlyTargeted then
 					st.firedThisCycle = true
@@ -1097,7 +1079,7 @@ task.spawn(function()
 end)
 
 -- =========================================================
--- スマホ対応リッチUIビルダー
+-- スマホ対応リッチUIビルダー（最小化時はアイコンボタンのみ表示）
 -- =========================================================
 local function switchTab(tabId)
 	for id, page in pairs(UI.pages) do
@@ -1117,6 +1099,30 @@ local function updateTapTargetMarker()
 	local tx, ty = getBlockTapScreenPoint()
 	UI.TapMarker.Position = UDim2.fromOffset(tx, ty)
 	UI.TapMarker.Visible = S.showTapTargetEnabled and (S.enabled or S.tapParryEnabled)
+end
+
+local function buildMinimizedIcon(sg)
+	local iconBtn = Instance.new("TextButton")
+	iconBtn.Name = "NKHubMinimizedIcon"
+	iconBtn.Size = UDim2.new(0, 48, 0, 48)
+	iconBtn.Position = UDim2.new(S.minIconXScale, S.minIconXOffset, S.minIconYScale, S.minIconYOffset)
+	iconBtn.BackgroundColor3 = THEME.bgDark
+	iconBtn.BackgroundTransparency = 0.08
+	iconBtn.BorderSizePixel = 0
+	iconBtn.Text = "◈"
+	iconBtn.TextColor3 = S.enabled and THEME.cyan or THEME.red
+	iconBtn.TextSize = 22
+	iconBtn.Font = Enum.Font.GothamBlack
+	iconBtn.AutoButtonColor = false
+	iconBtn.Visible = false
+	iconBtn.Parent = sg
+	Instance.new("UICorner", iconBtn).CornerRadius = UDim.new(1, 0)
+
+	local stroke = Instance.new("UIStroke", iconBtn)
+	stroke.Color = S.enabled and THEME.cyan or THEME.red
+	stroke.Thickness = 2
+	UI.MinimizedIconStroke = stroke
+	UI.MinimizedIconBtn = iconBtn
 end
 
 local function buildMobileFloatingControls(sg)
@@ -1155,7 +1161,7 @@ local function buildMobileFloatingControls(sg)
 	UI.MobileTapBtn = tapBtn
 
 	tapBtn.InputBegan:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch then
 			fireSingleParry(0.02, resolveUpwardJudgmentPos(nil))
 		end
 	end)
@@ -1198,23 +1204,23 @@ local function buildMobileFloatingControls(sg)
 	Instance.new("UICorner", dnBtn).CornerRadius = UDim.new(0, 8)
 
 	upBtn.InputBegan:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch then
 			S.freeCamVerticalDir = 1
 		end
 	end)
 	upBtn.InputEnded:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch then
 			if S.freeCamVerticalDir == 1 then S.freeCamVerticalDir = 0 end
 		end
 	end)
 
 	dnBtn.InputBegan:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch then
 			S.freeCamVerticalDir = -1
 		end
 	end)
 	dnBtn.InputEnded:Connect(function(inp)
-		if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+		if inp.UserInputType == Enum.UserInputType.Touch then
 			if S.freeCamVerticalDir == -1 then S.freeCamVerticalDir = 0 end
 		end
 	end)
@@ -1254,7 +1260,7 @@ local function buildTopAndNav(mf)
 	title.Size = UDim2.new(0, 220, 0, 20)
 	title.Position = UDim2.new(0, 46, 0, 4)
 	title.BackgroundTransparency = 1
-	title.Text = IS_MOBILE and "NK HUB · HOTBAR TAP" or "NK HUB · HOTBAR TAP"
+	title.Text = "NK HUB · TAP ONLY"
 	title.TextColor3 = THEME.textMain
 	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
@@ -1265,7 +1271,7 @@ local function buildTopAndNav(mf)
 	sub.Size = UDim2.new(0, 380, 0, 14)
 	sub.Position = UDim2.new(0, 46, 0, 25)
 	sub.BackgroundTransparency = 1
-	sub.Text = "HOTBAR.BLOCK & ABILITY · KEEP DIST & 1V1"
+	sub.Text = "HOTBAR.BLOCK & ABILITY · PURE TOUCH TAP"
 	sub.TextColor3 = THEME.cyanSoft
 	sub.TextSize = 9
 	sub.TextXAlignment = Enum.TextXAlignment.Left
@@ -1355,7 +1361,7 @@ local function buildTopAndNav(mf)
 		tx.Parent = bf
 
 		UI.navButtons[it.id] = { frame = bf, stroke = bs, icon = ic, text = tx }
-		bf.MouseButton1Click:Connect(function() switchTab(it.id) end)
+		bf.Activated:Connect(function() switchTab(it.id) end)
 	end
 end
 
@@ -1580,9 +1586,8 @@ local function buildMainLeft(mainPage)
 	fMin.Parent = fovCard
 
 	local fMax = Instance.new("TextLabel")
-	fMax.Size = UDim2.new(0.5, -8, 0, 13)
-	fMax.Position = UDim2.new(0, 8, 0, 40)
 	fMax.Size = UDim2.new(1, -16, 0, 13)
+	fMax.Position = UDim2.new(0, 8, 0, 40)
 	fMax.BackgroundTransparency = 1
 	fMax.Text = "120°"
 	fMax.TextColor3 = THEME.textSub
@@ -1766,7 +1771,7 @@ local function buildMainRight(mainPage)
 	foot.Size = UDim2.new(1, -16, 0, 16)
 	foot.Position = UDim2.new(0, 8, 0, 95)
 	foot.BackgroundTransparency = 1
-	foot.Text = "HOTBAR: BLOCK & ABILITY"
+	foot.Text = "TAP ONLY: HOTBAR.BLOCK & ABILITY"
 	foot.TextColor3 = THEME.cyanSoft
 	foot.TextSize = 8
 	foot.TextXAlignment = Enum.TextXAlignment.Left
@@ -1813,7 +1818,7 @@ local function buildSubPages(body)
 	UI.RingSubBtn, UI.RingSubStroke = makeSubBtn(52, "3D DETECTION RING : ON")
 	UI.FreeCamSubBtn, UI.FreeCamSubStroke = makeSubBtn(94, "FREE CAMERA (TOUCH DRAG + UP/DN) : OFF")
 	UI.AutoCamSubBtn, UI.AutoCamSubStroke = makeSubBtn(136, "AUTO CAMERA (UP / BACK SNAP) : ON")
-	UI.HumanSubBtn, UI.HumanSubStroke = makeSubBtn(178, "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF")
+	UI.HumanSubBtn, UI.HumanSubStroke = makeSubBtn(178, "HUMAN MOVEMENT (KEEP DIST & 1V1 TAP) : OFF")
 	UI.TapSpotMarkerSubBtn, UI.TapSpotMarkerSubStroke = makeSubBtn(220, "BLOCK TAP MARKER : ON")
 
 	local sys = Instance.new("Frame")
@@ -1838,7 +1843,7 @@ local function buildSubPages(body)
 	sBody.Position = UDim2.new(0, 8, 0, 10)
 	sBody.BackgroundTransparency = 1
 	sBody.Text = string.format(
-		"• Block Tap: Taps PlayerGui.%s.%s\n• Duel Ability: Taps PlayerGui.%s.%s (and Q)\n• Auto Cam Snap: Snaps upward or straight backward randomly\n• Human Move: Keeps >=%d studs away continuously; random stops when safe\n• Storage: %s",
+		"• Block Tap: Pure touch tap on PlayerGui.%s.%s\n• Duel Ability: Pure touch tap on PlayerGui.%s.%s\n• Minimize: Collapses into a draggable floating icon\n• Human Move: Keeps >=%d studs away continuously\n• Storage: %s",
 		HOTBAR_CONTAINER_NAME,
 		HOTBAR_BLOCK_BUTTON_NAME,
 		HOTBAR_CONTAINER_NAME,
@@ -1876,6 +1881,13 @@ local function bindUiEvents(mf)
 		UI.ToggleKnob.Position = S.enabled and UDim2.new(1, -23, 0.5, -10) or UDim2.new(0, 3, 0.5, -10)
 		UI.AutoCardStroke.Color = S.enabled and THEME.green or THEME.red
 
+		if UI.MinimizedIconBtn then
+			UI.MinimizedIconBtn.TextColor3 = S.enabled and THEME.cyan or THEME.red
+		end
+		if UI.MinimizedIconStroke then
+			UI.MinimizedIconStroke.Color = S.enabled and THEME.cyan or THEME.red
+		end
+
 		UI.RangeVisButton.Text = S.rangeVisualEnabled and "RING (3D): ON" or "RING (3D): OFF"
 		UI.RangeVisButton.TextColor3 = S.rangeVisualEnabled and THEME.cyan or THEME.textSub
 		UI.RingSubBtn.Text = S.rangeVisualEnabled and "3D DETECTION RING : ON" or "3D DETECTION RING : OFF"
@@ -1896,7 +1908,7 @@ local function bindUiEvents(mf)
 		UI.HumanBtn.Text = S.humanMoveEnabled and "ON" or "OFF"
 		UI.HumanBtn.TextColor3 = S.humanMoveEnabled and THEME.greenGlow or THEME.textSub
 		UI.HumanStroke.Color = S.humanMoveEnabled and THEME.green or THEME.borderDim
-		UI.HumanSubBtn.Text = S.humanMoveEnabled and "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : ON" or "HUMAN MOVEMENT (KEEP DIST & 1V1 Q) : OFF"
+		UI.HumanSubBtn.Text = S.humanMoveEnabled and "HUMAN MOVEMENT (KEEP DIST & 1V1 TAP) : ON" or "HUMAN MOVEMENT (KEEP DIST & 1V1 TAP) : OFF"
 		UI.HumanSubBtn.TextColor3 = S.humanMoveEnabled and THEME.greenGlow or THEME.textSub
 
 		UI.EspBtn.Text = S.espEnabled and "ON" or "OFF"
@@ -1944,20 +1956,20 @@ local function bindUiEvents(mf)
 		syncAllUi(); saveSettings()
 	end
 
-	UI.TogglePill.MouseButton1Click:Connect(function() S.enabled = not S.enabled; syncAllUi(); saveSettings() end)
-	UI.RangeVisButton.MouseButton1Click:Connect(toggleRange)
-	UI.RingSubBtn.MouseButton1Click:Connect(toggleRange)
-	UI.FreeCamBtn.MouseButton1Click:Connect(toggleFreeCam)
-	UI.FreeCamSubBtn.MouseButton1Click:Connect(toggleFreeCam)
-	UI.AutoCamBtn.MouseButton1Click:Connect(toggleAutoCam)
-	UI.AutoCamSubBtn.MouseButton1Click:Connect(toggleAutoCam)
-	UI.HumanBtn.MouseButton1Click:Connect(toggleHuman)
-	UI.HumanSubBtn.MouseButton1Click:Connect(toggleHuman)
-	UI.EspBtn.MouseButton1Click:Connect(toggleEsp)
-	UI.EspSubBtn.MouseButton1Click:Connect(toggleEsp)
-	UI.TapSpotMarkerSubBtn.MouseButton1Click:Connect(toggleTapMarker)
+	UI.TogglePill.Activated:Connect(function() S.enabled = not S.enabled; syncAllUi(); saveSettings() end)
+	UI.RangeVisButton.Activated:Connect(toggleRange)
+	UI.RingSubBtn.Activated:Connect(toggleRange)
+	UI.FreeCamBtn.Activated:Connect(toggleFreeCam)
+	UI.FreeCamSubBtn.Activated:Connect(toggleFreeCam)
+	UI.AutoCamBtn.Activated:Connect(toggleAutoCam)
+	UI.AutoCamSubBtn.Activated:Connect(toggleAutoCam)
+	UI.HumanBtn.Activated:Connect(toggleHuman)
+	UI.HumanSubBtn.Activated:Connect(toggleHuman)
+	UI.EspBtn.Activated:Connect(toggleEsp)
+	UI.EspSubBtn.Activated:Connect(toggleEsp)
+	UI.TapSpotMarkerSubBtn.Activated:Connect(toggleTapMarker)
 
-	UI.ResetBtn.MouseButton1Click:Connect(function()
+	UI.ResetBtn.Activated:Connect(function()
 		S.enabled = true; S.rangeVisualEnabled = true; S.espEnabled = true
 		S.humanMoveEnabled = false; S.autoCameraEnabled = true; S.showTapTargetEnabled = true
 		if S.freeCamEnabled then S.freeCamEnabled = false; exitFreeCam() end
@@ -1985,13 +1997,34 @@ local function bindUiEvents(mf)
 		end
 	end)
 
+	local iconDragging, iconDragStart, iconStartPos, iconMoved = false, nil, nil, false
+	UI.MinimizedIconBtn.InputBegan:Connect(function(inp)
+		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+			iconDragging = true
+			iconMoved = false
+			iconDragStart = inp.Position
+			iconStartPos = UI.MinimizedIconBtn.Position
+		end
+	end)
+
 	UserInputService.InputChanged:Connect(function(inp)
 		if sliding and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
 			setFovByX(inp.Position.X)
 		elseif dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
 			local delta = inp.Position - dStart
 			mf.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + delta.X, sPos.Y.Scale, sPos.Y.Offset + delta.Y)
-		elseif S.freeCamEnabled and not dragging and not sliding then
+		elseif iconDragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+			local delta = inp.Position - iconDragStart
+			if delta.Magnitude > 6 then
+				iconMoved = true
+			end
+			UI.MinimizedIconBtn.Position = UDim2.new(
+				iconStartPos.X.Scale,
+				iconStartPos.X.Offset + delta.X,
+				iconStartPos.Y.Scale,
+				iconStartPos.Y.Offset + delta.Y
+			)
+		elseif S.freeCamEnabled and not dragging and not sliding and not iconDragging then
 			if inp.UserInputType == Enum.UserInputType.MouseMovement and isFreeCamLooking() then
 				S.freeCamYaw -= inp.Delta.X * FREE_CAM_LOOK_SENS
 				S.freeCamPitch = math.clamp(S.freeCamPitch - inp.Delta.Y * FREE_CAM_LOOK_SENS, math.rad(-89), math.rad(89))
@@ -2006,22 +2039,29 @@ local function bindUiEvents(mf)
 		if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
 			if sliding then sliding = false; saveSettings() end
 			if dragging then dragging = false; saveSettings() end
+			if iconDragging then
+				iconDragging = false
+				saveSettings()
+				if not iconMoved then
+					mf.Visible = true
+					UI.MinimizedIconBtn.Visible = false
+				end
+			end
 		end
 	end)
 
-	local minimized = false
-	UI.MinBtn.MouseButton1Click:Connect(function()
-		minimized = not minimized
-		UI.BodyHolder.Visible = not minimized
-		mf.Size = minimized and UDim2.new(0, 540, 0, 60) or UDim2.new(0, 540, 0, 350)
-		UI.MinBtn.Text = minimized and "+" or "—"
+	-- 最小化時はウィンドウを消してアイコンのみ表示
+	UI.MinBtn.Activated:Connect(function()
+		mf.Visible = false
+		UI.MinimizedIconBtn.Visible = true
+		saveSettings()
 	end)
 
-	UI.CloseBtn.MouseButton1Click:Connect(function()
+	UI.CloseBtn.Activated:Connect(function()
 		saveSettings()
 		S.enabled = false; S.humanMoveEnabled = false; S.autoCameraEnabled = false
 		if S.freeCamEnabled then S.freeCamEnabled = false; exitFreeCam() end
-		stopHumanMovement(); S.keyPressToken += 1; releaseParryInput()
+		stopHumanMovement(); S.tapToken += 1; releaseParryTap()
 		RangeRingFolder:Destroy(); UI.ScreenGui:Destroy()
 	end)
 
@@ -2038,6 +2078,7 @@ do
 	sg.Parent = UiParent
 	UI.ScreenGui = sg
 
+	buildMinimizedIcon(sg)
 	buildMobileFloatingControls(sg)
 
 	local mf = Instance.new("Frame")
